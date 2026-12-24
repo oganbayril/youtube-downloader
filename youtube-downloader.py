@@ -4,6 +4,7 @@ import tempfile
 from multiprocessing import Manager, freeze_support
 import re
 import json
+import hashlib
 import subprocess
 import urllib.request
 import threading
@@ -24,16 +25,42 @@ os.makedirs(download_path, exist_ok=True)
 APP_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "youtube-downloader")
 YTDLP_EXE = os.path.join(APP_DATA_DIR, "yt-dlp.exe")
 YTDLP_RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+YTDLP_SHA256SUMS_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
 
 POPEN_FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+
+
+def _expected_ytdlp_sha256():
+    with urllib.request.urlopen(YTDLP_SHA256SUMS_URL) as resp:
+        sums = resp.read().decode("utf-8")
+    for line in sums.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "yt-dlp.exe":
+            return parts[0]
+    raise RuntimeError("Could not find yt-dlp.exe in the release checksum manifest.")
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def ensure_ytdlp():
     if os.path.exists(YTDLP_EXE):
         return
     os.makedirs(APP_DATA_DIR, exist_ok=True)
+    expected_sha256 = _expected_ytdlp_sha256()
+
     tmp_path = YTDLP_EXE + ".tmp"
     urllib.request.urlretrieve(YTDLP_RELEASE_URL, tmp_path)
+
+    if _sha256_file(tmp_path) != expected_sha256:
+        os.remove(tmp_path)
+        raise RuntimeError("Downloaded yt-dlp.exe failed checksum verification.")
+
     os.replace(tmp_path, YTDLP_EXE)
 
 
@@ -41,6 +68,8 @@ def update_ytdlp():
     if not os.path.exists(YTDLP_EXE):
         return
     try:
+        # yt-dlp's own -U updater verifies its release signature internally,
+        # unlike the plain HTTP fetch in ensure_ytdlp().
         subprocess.run([YTDLP_EXE, "-U"], capture_output=True, timeout=60, **POPEN_FLAGS)
     except Exception:
         pass
