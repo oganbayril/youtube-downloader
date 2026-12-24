@@ -1,11 +1,12 @@
 [project]
 name = "youtube-downloader-main"
 version = "0.1.0"
-description = "Add your description here"
+description = "A simple video downloader for YouTube and most other sites"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "ctkmessagebox>=2.7",
     "customtkinter>=5.2.2",
+    "pillow>=11.2.1",
     "pyinstaller>=6.19.0",
 ]

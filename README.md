@@ -1,19 +1,22 @@
-# YouTube Downloader
+# Video Downloader
 
-A user-friendly YouTube downloader with a modern GUI that downloads videos in MP4/MP3 formats with multiple quality options.
+A user-friendly video downloader with a modern GUI. It's built around YouTube, but works with X, Instagram and most other sites that [yt-dlp supports](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md). Videos are saved as MP4 and audio as MP3.
 
 ## Features
 
 - **Modern GUI**: Built with CustomTkinter for a clean, intuitive interface
-- **Multiple Quality Options**: Choose from resolutions including 144p, 240p, 360p, 480p, 720p, 1080p, 1440p, 2160p (4K), and 4320p (8K)
+- **Multiple Quality Options**: Choose from every resolution the video has, up to 4320p (8K), with estimated file sizes
+- **Video Preview**: See the title, thumbnail and duration before you download
+- **Fast Downloads**: Videos are only converted when there's no ready-made MP4, and you can skip that by choosing MKV
 - **Audio Downloads**: Download audio-only files in MP3 format
+- **Choose Your Folder**: Save to any folder, and the app remembers it
 - **Real-time Progress Tracking**: Visual progress bar with detailed status updates
 - **Safe Operation**: Confirmation dialogs prevent accidental interruption during downloads
-- **Process Transparency**: Clear status messages showing current operation (extracting, downloading video+audio, merging, etc.)
+- **Process Transparency**: Clear status messages showing current operation (extracting, downloading, converting, etc.)
 
 ## How It Works
 
-1. **Paste URL**: Simply paste any YouTube video URL into the input field
+1. **Paste URL**: Simply paste a video URL into the input field
 2. **Extract Info**: Click download to extract video information and available formats
 3. **Choose Quality**: A new window opens showing all available resolutions and audio options
 4. **Download**: Click the button next to your preferred quality to start downloading
@@ -21,8 +24,10 @@ A user-friendly YouTube downloader with a modern GUI that downloads videos in MP
 
 ## System Requirements
 
-- Python 3.7+
+- Windows (the app downloads and uses yt-dlp.exe)
+- Python 3.11+
 - FFmpeg (required for video/audio processing)
+- [Deno](https://deno.com/) (recommended, yt-dlp needs it for YouTube)
 - Internet connection
 
 ## Installation
@@ -47,28 +52,6 @@ A user-friendly YouTube downloader with a modern GUI that downloads videos in MP
    ffmpeg -version
    ```
 
-#### macOS:
-Using Homebrew (recommended):
-```bash
-brew install ffmpeg
-```
-
-Or download from the official website and follow the macOS-specific instructions.
-
-#### Linux:
-Ubuntu/Debian:
-```bash
-sudo apt update
-sudo apt install ffmpeg
-```
-
-CentOS/RHEL/Fedora:
-```bash
-sudo yum install ffmpeg
-# or for newer versions:
-sudo dnf install ffmpeg
-```
-
 ### Step 2: Run the Application
 
 #### Using uv (Recommended)
@@ -76,13 +59,8 @@ sudo dnf install ffmpeg
 2. Download or clone this repository to a folder
 3. Install uv if you haven't already:
    - Visit [uv's official website](https://docs.astral.sh/uv/)
-   - Follow the installation instructions for your operating system
    - Or use the quick install script:
      ```bash
-     # On macOS and Linux:
-     curl -LsSf https://astral.sh/uv/install.sh | sh
-     
-     # On Windows:
      powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
      ```
 4. Install dependencies:
@@ -91,7 +69,7 @@ sudo dnf install ffmpeg
    ```
 5. Run the application:
    ```bash
-   python main.py
+   uv run youtube-downloader.py
    ```
 
 #### Alternative Installation
@@ -99,27 +77,32 @@ sudo dnf install ffmpeg
 2. Download or clone this repository to a folder
 3. Install dependencies manually:
    ```bash
-   pip install customtkinter>=5.2.2 yt-dlp>=2025.6.9 ctkmessagebox>=2.7
+   pip install "customtkinter>=5.2.2" "ctkmessagebox>=2.7" "pillow>=11.2.1"
    ```
 4. Run the application:
    ```bash
-   python main.py
+   python youtube-downloader.py
    ```
+
+yt-dlp itself is downloaded the first time you start the app, and kept up to date after that.
+
+### Building the exe (optional)
+```bash
+uv run pyinstaller youtube-downloader.spec
+```
+The result is `dist/youtube-downloader.exe`.
 
 ## Usage
 
 1. **Launch** the application
-2. **Paste** the YouTube video URL in the input field
+2. **Paste** the video URL in the input field
 3. **Click Download** to extract video information
-4. **Select Quality** from the popup window showing available options:
-   - Video resolutions: 144p, 240p, 360p, 480p, 720p, 1080p, 1440p, 2160p (4K), 4320p (8K)
-   - Audio-only option for MP3 downloads
-5. **Monitor Progress** through the progress bar and status messages:
-   - "Extracting data..."
-   - "Downloading audio and video streams separately..."
-   - "Downloading audio..." (If user's downloading an audio-only.)
-   - "Merging streams..."
-   - "Download complete!"
+4. **Select Quality** from the popup window. Some resolutions, usually 1440p and above on YouTube, have no ready-made MP4. For those you can choose:
+   - **MP4** (default): converted after downloading, plays everywhere but can take long
+   - **MKV (faster)**: no conversion, but some players may not open it
+5. **Monitor Progress** through the progress bar and status messages. If the normal download method fails, the app automatically tries again with a backup method.
+
+If a link points to a video inside a playlist, only that video is downloaded. Links to a whole playlist aren't supported.
 
 ## Safety Features
 
@@ -136,25 +119,26 @@ sudo dnf install ffmpeg
 
 **Download fails:**
 - Check your internet connection
-- Verify the YouTube URL is correct and the video is publicly available
+- Verify the URL is correct and the video is publicly available
+- For age-restricted or private videos, sign in with Firefox and tick "Use Firefox cookies"
 - Some videos may have restrictions that prevent downloading
 
 **Application won't start:**
 - Ensure all Python dependencies are installed
-- Check that you're using a compatible Python version (3.7+)
+- Check that you're using a compatible Python version (3.11+)
 
 ## Notes
 
 - Download speeds depend on your internet connection and video file size
 - Higher quality videos (1440p, 2160p, 4320p) will take longer to download and require more storage space
-- The application respects YouTube's terms of service - only download content you have permission to download
+- Only download content you have permission to download
 
 ## Support
 
 If you encounter issues, please check that:
 1. FFmpeg is properly installed and accessible
 2. Your internet connection is stable
-3. The YouTube URL is valid and accessible
+3. The URL is valid and accessible
 
 ## License
 
@@ -163,4 +147,4 @@ You are free to use, modify, and distribute this code for personal and commercia
 
 ---
 
-*This tool is for personal use only. Please respect copyright laws and YouTube's terms of service.*
+*This tool is for personal use only. Please respect copyright laws and the terms of service of the sites you use.*

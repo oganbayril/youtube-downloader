@@ -1,28 +1,45 @@
 import customtkinter as tk
-import os
-import tempfile
-from multiprocessing import Manager, freeze_support
-import re
-import json
-import hashlib
-import subprocess
-import urllib.request
-import threading
-from CTkMessagebox import CTkMessagebox as messagebox
 import concurrent.futures
+import ctypes
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from multiprocessing import Manager, freeze_support
+from tkinter import filedialog
 
-download_path = os.path.join(os.path.expanduser("~"), "Downloads")
+from CTkMessagebox import CTkMessagebox as messagebox
+from PIL import Image
 
-GUI_WIDTH, GUI_HEIGHT = 700, 250
+APP_NAME = "Video Downloader"
+GUI_WIDTH, GUI_HEIGHT = 700, 340
+PICKER_WIDTH = 600
+THUMBNAIL_SIZE = (320, 180)
+MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024
+
+# Share of the progress bar the download gets when the video has to be converted afterwards
 DOWNLOAD_WEIGHT = 0.3
-MERGE_WEIGHT = 0.7
+# Share of the download itself that belongs to the video stream, the rest is audio
+VIDEO_SHARE = 0.9
+MP3_KBPS = 192
+
+# Original language first, then whatever plays everywhere without converting: H.264, no HDR, stereo AAC
+FORMAT_SORT = "lang,vcodec:h264,hdr:sdr,channels:2,acodec:aac"
 
 standard_resolutions = [144, 240, 360, 480, 720, 1080, 1440, 2160, 4320]
 
-os.makedirs(download_path, exist_ok=True)
-
+DEFAULT_DOWNLOAD_PATH = os.path.join(os.path.expanduser("~"), "Downloads")
 APP_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "youtube-downloader")
+SETTINGS_FILE = os.path.join(APP_DATA_DIR, "settings.json")
 YTDLP_EXE = os.path.join(APP_DATA_DIR, "yt-dlp.exe")
 YTDLP_RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 YTDLP_SHA256SUMS_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
@@ -79,8 +96,151 @@ class DownloadCancelled(Exception):
     pass
 
 
+def resource_path(name):
+    # PyInstaller unpacks bundled files into sys._MEIPASS
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def load_download_path():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            path = json.load(f)["download_path"]
+        if os.path.isdir(path):
+            return path
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    os.makedirs(DEFAULT_DOWNLOAD_PATH, exist_ok=True)
+    return DEFAULT_DOWNLOAD_PATH
+
+
+def save_download_path(path):
+    os.makedirs(APP_DATA_DIR, exist_ok=True)
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"download_path": path}, f)
+
+
+def is_youtube_url(url):
+    host = urllib.parse.urlparse(url if "://" in url else f"https://{url}").hostname or ""
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def strip_playlist(url):
+    """Reduce a YouTube link to just its video, or return None if there is nothing to cut."""
+    if not is_youtube_url(url):
+        return None
+    parsed = urllib.parse.urlparse(url if "://" in url else f"https://{url}")
+    video_id = urllib.parse.parse_qs(parsed.query).get("v", [None])[0]
+    if not video_id and parsed.hostname == "youtu.be":
+        video_id = parsed.path.strip("/")
+    if not video_id:
+        return None
+    clean = f"https://www.youtube.com/watch?v={video_id}"
+    return clean if clean != url else None
+
+
+def resolution_tier(width, height):
+    """The "1080p"-style name of a frame size, so 1920x800 and 1080x1920 both count as 1080p."""
+    if not width:
+        return height
+    tier = max(min(width, height), max(width, height) * 9 / 16)
+    for standard in standard_resolutions:
+        if abs(tier - standard) <= standard * 0.03:
+            return standard
+    return round(tier)
+
+
+def format_size(size):
+    if not size:
+        return ""
+    if size >= 1000 ** 3:
+        return f"~{size / 1000 ** 3:.1f} GB"
+    return f"~{max(size / 1000 ** 2, 0.1):.{0 if size >= 10 ** 7 else 1}f} MB"
+
+
+def format_duration(seconds):
+    if not seconds:
+        return ""
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+
+
+def build_options(info, youtube):
+    """Turn yt-dlp's format list into the rows of the download window.
+
+    yt-dlp sorts formats from worst to best (following FORMAT_SORT), so the last match wins.
+    """
+    formats = [f for f in info.get("formats") or [] if not f.get("has_drm")]
+    duration = info.get("duration")
+
+    def size_of(fmt):
+        size = fmt.get("filesize") or fmt.get("filesize_approx")
+        return size or (fmt["tbr"] * 125 * duration if fmt.get("tbr") and duration else None)
+
+    def is_h264(fmt):
+        # Some sites don't report a codec; an mp4 is then most likely H.264, and it's checked after the download
+        codec = fmt.get("vcodec")
+        return codec.startswith(("avc", "h264")) if codec else fmt.get("ext") == "mp4"
+
+    # A codec of None means "unknown", only "none" means the stream isn't there
+    videos = [f for f in formats if f.get("vcodec") != "none"]
+    audios = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+    best_audio = audios[-1] if audios else None
+
+    def rank(indexed):
+        index, fmt = indexed
+        # YouTube's only combined format is a low quality one
+        return is_h264(fmt), youtube and fmt.get("acodec") == "none", index
+
+    def make_option(label, candidates):
+        video = max(enumerate(candidates), key=rank)[1]
+        audio = best_audio if video.get("acodec") == "none" else None
+        sizes = [size_of(f) for f in (video, audio) if f]
+        return {
+            "kind": "video",
+            "label": label,
+            "video_id": video["format_id"],
+            "audio_id": audio["format_id"] if audio else None,
+            "width": video.get("width"),
+            "height": video.get("height"),
+            "size": sum(sizes) if all(sizes) else None,
+            "needs_conversion": not is_h264(video),
+        }
+
+    tiers = {}
+    for fmt in videos:
+        if fmt.get("height"):
+            tiers.setdefault(resolution_tier(fmt.get("width"), fmt["height"]), []).append(fmt)
+
+    options = []
+    for tier in sorted(tiers, reverse=True):
+        option = make_option(f"{tier}p", tiers[tier])
+        width, height = option["width"], option["height"]
+        if width and abs(width / height - 16 / 9) > 0.03:
+            option["label"] += f" ({width}x{height})"
+        options.append(option)
+
+    if options:
+        options.insert(0, {**options[0], "label": f"Best available - {options[0]['label']}"})
+    elif videos:
+        options.append(make_option("Best available", videos))
+
+    audio_source = best_audio or next((f for f in reversed(videos) if f.get("acodec") != "none"), None)
+    if audio_source:
+        options.append({
+            "kind": "audio",
+            "label": "Audio only",
+            "audio_id": audio_source["format_id"],
+            "size": duration * MP3_KBPS * 125 if duration else None,
+            "needs_conversion": False,
+        })
+    return options
+
+
 class Downloader:
     _PROGRESS_RE = re.compile(r"\[download\]\s+([\d.]+)%")
+    _FFMPEG_TIME_RE = re.compile(r"out_time_us=(\d+)")
 
     def get_unique_filename(self, filepath, ext):
         file = f"{filepath}.{ext}"
@@ -90,236 +250,300 @@ class Downloader:
             counter += 1
         return file
 
-    def _detect_platform(self, url):
-        if "youtube.com" in url or "youtu.be" in url:
-            return "youtube"
-        if "twitter.com" in url or "x.com" in url:
-            return "x"
-        if "instagram.com" in url:
-            return "instagram"
-        return "other"
-
-    def _base_args(self, youtube=False):
-        args = ["--no-warnings", "--geo-bypass", "--no-playlist"]
+    def _base_args(self, youtube=False, use_cookies=False):
+        args = ["--no-warnings", "--geo-bypass", "--no-playlist", "--playlist-items", "1", "-S", FORMAT_SORT]
         if youtube:
             args += ["--remote-components", "ejs:github"]
-        return args
-
-    def _last_error_line(self, stderr):
-        lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-        return lines[-1] if lines else "yt-dlp failed."
-
-    def extract_data(self, url, cancel_event, use_cookies=False):
-        platform = self._detect_platform(url)
-        is_youtube = platform == "youtube"
-
-        args = [YTDLP_EXE, "--dump-json", *self._base_args(youtube=is_youtube)]
         if use_cookies:
             args += ["--cookies-from-browser", "firefox"]
-        args.append(url)
+        return args
 
-        try:
-            result = subprocess.run(
-                args, capture_output=True, encoding="utf-8", errors="replace", **POPEN_FLAGS
-            )
-            if result.returncode != 0:
-                return self._last_error_line(result.stderr), None, None, None, platform
+    def _error_message(self, output):
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        errors = [line for line in lines if line.startswith("ERROR:")]
+        return (errors or lines or ["yt-dlp failed."])[-1]
 
-            video_info = json.loads(result.stdout)
+    def _kill(self, process):
+        # yt-dlp.exe runs as a parent and a child process, and terminate() would only stop the parent
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, **POPEN_FLAGS)
+        else:
+            process.terminate()
 
-            if video_info.get("is_live"):
-                return "Live streams are not supported.", None, None, None, platform
-
-            video_title = video_info["title"]
-            formats = video_info.get("formats", [])
-            duration = video_info.get("duration")
-
-            allowed_chars = " _-().!,'&[]{}"
-            title = "".join(c if c.isalnum() or c in allowed_chars else "_" for c in video_title)
-            output = f"{download_path}/{title}"
-
-            stream_map = {}
-            resolutions = []
-
-            for stream in formats:
-                vcodec = stream.get("vcodec")
-                acodec = stream.get("acodec")
-                height = stream.get("height")
-
-                if is_youtube:
-                    if vcodec != "none" and acodec == "none" and height in standard_resolutions:
-                        resolution = f"{height}p"
-                        resolutions.append(resolution)
-                        stream_map[resolution] = height
-                else:
-                    if vcodec not in (None, "none") and height:
-                        resolution = f"{height}p"
-                        resolutions.append(resolution)
-                        stream_map[resolution] = height
-
-            resolutions = sorted(set(resolutions), key=lambda x: int(x[:-1]), reverse=True)
-            resolutions.append("Audio")
-            stream_map["Audio"] = None
-
-            return resolutions, stream_map, output, duration, platform
-
-        except Exception as e:
-            return str(e), None, None, None, platform
-
-    def _run_download(self, args, cancel_event, on_progress):
+    def _run(self, args, cancel_event, on_line=None):
+        """Run a command to the end and return (returncode, stdout, stderr), killing it on cancel."""
         process = subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-            encoding="utf-8",
-            errors="replace",
-            **POPEN_FLAGS,
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace", **POPEN_FLAGS,
         )
-        output_tail = []
+        output = {}
 
-        for line in process.stdout:
-            if cancel_event.is_set():
-                process.terminate()
+        def read_stdout():
+            lines = []
+            for line in process.stdout:
+                if on_line:
+                    on_line(line)
+                else:
+                    lines.append(line)
+            output["stdout"] = "".join(lines)
+
+        def read_stderr():
+            output["stderr"] = process.stderr.read()
+
+        readers = [threading.Thread(target=target, daemon=True) for target in (read_stdout, read_stderr)]
+        for reader in readers:
+            reader.start()
+
+        cancelled = False
+        while process.poll() is None:
+            if cancel_event.wait(0.2):
+                cancelled = True
+                self._kill(process)
                 process.wait()
-                raise DownloadCancelled("Download cancelled by user.")
+        for reader in readers:
+            reader.join(timeout=5)
+        if cancelled:
+            raise DownloadCancelled("Download cancelled by user.")
+        return process.returncode, output.get("stdout", ""), output.get("stderr", "")
 
-            output_tail.append(line)
-            if len(output_tail) > 20:
-                output_tail.pop(0)
+    def _fetch_thumbnail(self, url):
+        if not url or not url.startswith(("http://", "https://")):
+            return None
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                return resp.read(MAX_THUMBNAIL_BYTES)
+        except Exception:
+            return None
 
+    def extract_data(self, url, cancel_event, use_cookies=False):
+        """Return a dict describing the video, or {"error": message}."""
+        try:
+            youtube = is_youtube_url(url)
+            args = [YTDLP_EXE, "--dump-json", *self._base_args(youtube, use_cookies), "--"]
+
+            code, stdout, stderr = self._run([*args, url], cancel_event)
+            single_video = strip_playlist(url)
+            if (code != 0 or not stdout.strip()) and single_video:
+                url = single_video
+                code, stdout, stderr = self._run([*args, url], cancel_event)
+            if code != 0:
+                return {"error": self._error_message(stderr)}
+            if not stdout.strip():
+                return {"error": "No video was found at this link."}
+
+            info_json = stdout.splitlines()[0]
+            info = json.loads(info_json)
+
+            if youtube and info.get("playlist_id"):
+                return {"error": "This link is a whole playlist or channel. Open one of its videos and use that link."}
+            if info.get("is_live"):
+                return {"error": "Live streams are not supported."}
+
+            options = build_options(info, youtube)
+            if not options:
+                return {"error": "No downloadable video or audio was found at this link."}
+
+            return {
+                "url": url,
+                "youtube": youtube,
+                "title": info.get("title") or "video",
+                "site": info.get("extractor_key") or "",
+                "duration": info.get("duration"),
+                "playlist_count": info.get("playlist_count") or 1,
+                "thumbnail": self._fetch_thumbnail(info.get("thumbnail")),
+                "options": options,
+                "info_json": info_json,
+            }
+        except DownloadCancelled:
+            return {"error": "Cancelled."}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def _safe_title(self, title):
+        allowed_chars = " _-().!,'&[]{}"
+        safe = "".join(c if c.isalnum() or c in allowed_chars else "_" for c in title)
+        return safe[:150].strip(" .") or "video"
+
+    def _ytdlp_download(self, args, work_dir, name, cancel_event, on_progress):
+        """Run a yt-dlp download and return the path of the finished file."""
+        def on_line(line):
             match = self._PROGRESS_RE.search(line)
             if match:
-                on_progress(float(match.group(1)))
+                on_progress(float(match.group(1)) / 100)
 
-        process.wait()
-        if process.returncode != 0:
-            raise RuntimeError("yt-dlp failed:\n" + "".join(output_tail))
+        template = os.path.join(work_dir, name).replace("%", "%%") + ".%(ext)s"
+        code, _, stderr = self._run([YTDLP_EXE, "--newline", "-o", template, *args], cancel_event, on_line)
+        if code != 0:
+            raise RuntimeError(self._error_message(stderr))
+        files = [f for f in os.listdir(work_dir) if os.path.splitext(f)[0] == name]
+        if not files:
+            raise RuntimeError("yt-dlp finished without producing a file.")
+        return os.path.join(work_dir, files[0])
 
-    def download_stream(self, stream_map, stream, link, output, queue, cancel_event, duration, use_cookies=False, platform="youtube"):
-        try:
-            is_youtube = platform == "youtube"
-            cookie_args = ["--cookies-from-browser", "firefox"] if use_cookies else []
+    def _download_native(self, data, option, container, work_dir, cancel_event, report, use_cookies, info_file):
+        """Default method: yt-dlp downloads the streams and joins them itself."""
+        source = ["--load-info-json", info_file] if info_file else ["--", data["url"]]
+        base = self._base_args(data["youtube"], use_cookies)
 
-            if stream == "Audio":
-                output_file = self.get_unique_filename(output, "mp3")
-                args = [
-                    YTDLP_EXE, "-f", "bestaudio/best", "-o", output_file, "--newline",
-                    *self._base_args(youtube=is_youtube), *cookie_args, link,
-                ]
-                self._run_download(args, cancel_event, lambda percent: queue.put(percent / 100))
-                return "Download completed."
+        if option["kind"] == "audio":
+            args = ["-f", option["audio_id"], "-x", "--audio-format", "mp3", "--audio-quality", f"{MP3_KBPS}K"]
+            return [self._ytdlp_download(
+                [*args, *base, *source], work_dir, "audio", cancel_event,
+                lambda p: report("Downloading audio" if p < 1 else "Converting to MP3", p),
+            )]
 
-            elif is_youtube:
-                download_progress = {"video": 0, "audio": 0, "merge": 0}
-                with tempfile.TemporaryDirectory() as temp_dir:
-                    video_temp = os.path.join(temp_dir, "temp_video.mp4")
-                    audio_temp = os.path.join(temp_dir, "temp_audio.m4a")
+        selector = option["video_id"]
+        if option["audio_id"]:
+            selector += f"+{option['audio_id']}"
+        # Only an H.264 stream is safe to put in an mp4 as it is. Everything else goes through mkv.
+        merge_format = "mp4" if container == "mp4" and not option["needs_conversion"] else "mkv"
 
-                    def make_progress_cb(key):
-                        def cb(percent):
-                            download_progress[key] = percent
-                            total_progress = (
-                                DOWNLOAD_WEIGHT * ((download_progress["video"] + download_progress["audio"]) / 2)
-                                + MERGE_WEIGHT * download_progress["merge"]
-                            )
-                            queue.put(total_progress / 100)
-                        return cb
+        progress = {"last": 0, "part": 0}
 
-                    height = stream_map[stream]
-                    base = self._base_args(youtube=True)
-
-                    video_args = [
-                        YTDLP_EXE, "-f", f"bestvideo[height={height}][ext=mp4]/bestvideo[height={height}]",
-                        "-o", video_temp, "--newline", *base, *cookie_args, link,
-                    ]
-                    audio_args = [
-                        YTDLP_EXE, "-f", "bestaudio[ext=m4a]/bestaudio",
-                        "-o", audio_temp, "--newline", *base, *cookie_args, link,
-                    ]
-
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                        video_future = executor.submit(self._run_download, video_args, cancel_event, make_progress_cb("video"))
-                        audio_future = executor.submit(self._run_download, audio_args, cancel_event, make_progress_cb("audio"))
-                        concurrent.futures.wait([video_future, audio_future])
-                        video_future.result()
-                        audio_future.result()
-
-                    self._merge_audio_video(audio_temp, video_temp, output, download_progress, queue, cancel_event, duration)
-                    return "Download completed."
-
+        def on_progress(p):
+            # The video comes first, then the audio starts over from 0%
+            if option["audio_id"] and p < progress["last"] - 0.5:
+                progress["part"] = 1
+            progress["last"] = p
+            if not option["audio_id"]:
+                report("Downloading", p)
+            elif progress["part"] == 0:
+                report("Downloading video", p * VIDEO_SHARE)
             else:
-                output_file = self.get_unique_filename(output, "mp4")
-                height = stream_map[stream]
-                args = [
-                    YTDLP_EXE, "-f", f"bestvideo[height={height}]+bestaudio/best[height={height}]/best",
-                    "-o", output_file, "--newline", "--merge-output-format", "mp4",
-                    *self._base_args(youtube=False), *cookie_args, link,
-                ]
-                self._run_download(args, cancel_event, lambda percent: queue.put(percent / 100))
-                return "Download completed."
+                report("Downloading audio", VIDEO_SHARE + p * (1 - VIDEO_SHARE))
 
+        return [self._ytdlp_download(
+            ["-f", selector, "--merge-output-format", merge_format, *base, *source],
+            work_dir, "video", cancel_event, on_progress,
+        )]
+
+    def _download_separately(self, data, option, work_dir, cancel_event, report, use_cookies):
+        """Backup method: two parallel yt-dlp downloads that we join with ffmpeg ourselves."""
+        base = self._base_args(data["youtube"], use_cookies)
+        size = f"[height={option['height']}]" if option["height"] else ""
+        if size and option["width"]:
+            size += f"[width={option['width']}]"
+        progress = {"video": 0, "audio": 0}
+
+        def download(name, selector):
+            def on_progress(p):
+                progress[name] = p
+                report("Downloading streams separately", progress["video"] * VIDEO_SHARE + progress["audio"] * (1 - VIDEO_SHARE))
+            return self._ytdlp_download(["-f", selector, *base, "--", data["url"]], work_dir, name, cancel_event, on_progress)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            video = executor.submit(download, "video", f"{option['video_id']}/bv{size}")
+            audio = executor.submit(download, "audio", f"{option['audio_id']}/ba")
+            return [video.result(), audio.result()]
+
+    def _codecs(self, path):
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_disposition=attached_pic", "-of", "json", path],
+            capture_output=True, encoding="utf-8", errors="replace", **POPEN_FLAGS,
+        )
+        streams = json.loads(result.stdout or "{}").get("streams", [])
+        codecs = {}
+        for stream in streams:
+            if not stream.get("disposition", {}).get("attached_pic"):
+                codecs.setdefault(stream["codec_type"], stream["codec_name"])
+        return codecs
+
+    def _finalize(self, files, container, work_dir, duration, cancel_event, report):
+        """Turn the downloaded file(s) into one file of the wanted type, re-encoding only when there's no way around it."""
+        codecs = {}
+        for file in files:
+            codecs.update(self._codecs(file))
+        copy_video = container == "mkv" or codecs.get("video") in (None, "h264")
+        copy_audio = container == "mkv" or codecs.get("audio") in (None, "aac", "mp3")
+
+        if len(files) == 1 and copy_video and copy_audio and files[0].endswith(f".{container}"):
+            return files[0]
+
+        output = os.path.join(work_dir, f"final.{container}")
+        command = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1"]
+        for file in files:
+            command += ["-i", file]
+        for index in range(len(files)):
+            command += ["-map", f"{index}:V?", "-map", f"{index}:a?"]
+        # yuv420p because most players can't show 10-bit H.264, and the filter because it needs even dimensions
+        command += ["-c:v", "copy"] if copy_video else [
+            "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+        ]
+        command += ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "192k"]
+        if container == "mp4":
+            command += ["-movflags", "+faststart"]
+        command.append(output)
+
+        stage = "Merging streams" if copy_video else "Converting to MP4"
+
+        def on_line(line):
+            match = self._FFMPEG_TIME_RE.search(line)
+            if match and duration:
+                report(stage, min(int(match.group(1)) / 1e6 / duration, 1), finalizing=True)
+
+        report(stage, 0, finalizing=True)
+        code, _, stderr = self._run(command, cancel_event, on_line)
+        if code != 0:
+            raise RuntimeError(f"ffmpeg failed: {self._error_message(stderr)}")
+        return output
+
+    def _remove_dir(self, path):
+        # Windows can hold on to files for a moment after their process was killed
+        for _ in range(10):
+            shutil.rmtree(path, ignore_errors=True)
+            if not os.path.exists(path):
+                return
+            time.sleep(0.3)
+
+    def download_stream(self, data, option, container, target_dir, queue, cancel_event, use_cookies=False):
+        """Return {"path": file}, {"cancelled": True} or {"error": message}."""
+        work_dir = None
+        # Converting takes far longer than downloading, so it gets most of the progress bar
+        converting = option["needs_conversion"] and container == "mp4"
+        download_share = DOWNLOAD_WEIGHT if converting else 1
+
+        def report(stage, fraction, finalizing=False):
+            if converting:
+                fraction = download_share + (1 - download_share) * fraction if finalizing else fraction * download_share
+            queue.put((stage, fraction))
+
+        try:
+            # Everything happens in a temporary folder, so a failed or cancelled download leaves nothing behind
+            work_dir = tempfile.mkdtemp(prefix=".video-downloader-", dir=target_dir)
+            info_file = os.path.join(work_dir, "info.json")
+            with open(info_file, "w", encoding="utf-8") as f:
+                f.write(data["info_json"])
+
+            try:
+                files = self._download_native(data, option, container, work_dir, cancel_event, report, use_cookies, info_file)
+            except DownloadCancelled:
+                raise
+            except Exception:
+                report("Retrying with the backup method", 0)
+                backup_dir = os.path.join(work_dir, "backup")
+                os.mkdir(backup_dir)
+                if option["kind"] == "video" and option["audio_id"]:
+                    files = self._download_separately(data, option, backup_dir, cancel_event, report, use_cookies)
+                else:
+                    # A single stream can't be split, so start over with fresh links instead
+                    files = self._download_native(data, option, container, backup_dir, cancel_event, report, use_cookies, None)
+
+            if option["kind"] == "audio":
+                result, ext = files[0], "mp3"
+            else:
+                result, ext = self._finalize(files, container, work_dir, data["duration"], cancel_event, report), container
+
+            path = self.get_unique_filename(os.path.join(target_dir, self._safe_title(data["title"])), ext)
+            os.rename(result, path)
+            return {"path": path}
+        except DownloadCancelled:
+            return {"cancelled": True}
         except Exception as e:
-            return e
-
-    def _merge_audio_video(self, audio_path, video_path, output, download_progress, queue, cancel_event, duration):
-        output = self.get_unique_filename(output, "mp4")
-        command = ["ffmpeg", "-i", video_path, "-i", audio_path]
-        if duration:
-            command.extend(["-t", str(duration)])
-        command.extend([
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "23",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-movflags", "+faststart",
-            "-y",
-            output,
-        ])
-
-        popen_kwargs = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "universal_newlines": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-
-        process = subprocess.Popen(command, **popen_kwargs)
-        stderr_tail = []
-
-        for line in process.stderr:
-            if cancel_event.is_set():
-                process.terminate()
-                process.wait()
-                if os.path.exists(output):
-                    os.remove(output)
-                raise DownloadCancelled("Download cancelled by user.")
-
-            stderr_tail.append(line)
-            if len(stderr_tail) > 20:
-                stderr_tail.pop(0)
-
-            if "time=" in line and duration:
-                match = re.search(r"time=(\d+):(\d+):(\d+\.\d+)", line)
-                if match:
-                    hours, minutes, seconds = map(float, match.groups())
-                    elapsed = hours * 3600 + minutes * 60 + seconds
-                    download_progress["merge"] = (elapsed / duration) * 100
-                    total_progress = (
-                        DOWNLOAD_WEIGHT * ((download_progress["video"] + download_progress["audio"]) / 2)
-                        + MERGE_WEIGHT * download_progress["merge"]
-                    )
-                    queue.put(total_progress / 100)
-
-        process.wait()
-        if process.returncode != 0:
-            if os.path.exists(output):
-                os.remove(output)
-            raise RuntimeError("ffmpeg failed to merge audio/video:\n" + "".join(stderr_tail))
+            return {"error": str(e)}
+        finally:
+            if work_dir:
+                self._remove_dir(work_dir)
 
 
 class Gui:
@@ -332,12 +556,13 @@ class Gui:
         self.manager = Manager()
         self.progress_queue = self.manager.Queue()
         self.cancel_event = self.manager.Event()
-        self.link = None
+        self.downloader = Downloader()
         self.use_cookies = False
-        self.platform = "youtube"
+        self.download_path = load_download_path()
 
         self.root = root
-        self.root.title("Youtube downloader")
+        self.root.title(APP_NAME)
+        self._set_icon(self.root)
         root.protocol("WM_DELETE_WINDOW", self.close_gui)
 
         self.screen_width = root.winfo_screenwidth()
@@ -348,25 +573,71 @@ class Gui:
         self.root.geometry(f"{GUI_WIDTH}x{GUI_HEIGHT}+{pos_left}+{pos_top}")
         self.root.resizable(False, False)
 
-        self.info_label = tk.CTkLabel(master=root, text="YouTube, X or Instagram link:")
-        self.user_input = tk.CTkEntry(master=root, placeholder_text="Insert link here", width=300)
+        self.info_label = tk.CTkLabel(master=root, text="Video link (YouTube, X, Instagram and most other sites):")
+        self.user_input = tk.CTkEntry(master=root, placeholder_text="Insert link here", width=400)
         self.use_cookies_checkbox = tk.CTkCheckBox(
             master=root,
             text="Use Firefox cookies (for age-restricted or private content)",
         )
+        self.folder_frame = tk.CTkFrame(master=root, fg_color="transparent")
+        self.folder_label = tk.CTkLabel(master=self.folder_frame, text="")
+        self.change_folder_button = tk.CTkButton(master=self.folder_frame, text="Change", width=70, command=self.change_folder)
+        self.open_folder_button = tk.CTkButton(master=self.folder_frame, text="Open folder", width=90, command=self.open_folder)
         self.download_button = tk.CTkButton(master=root, text="Download", command=self.start_extract)
-        self.progress_bar = tk.CTkProgressBar(master=root, width=250, height=20)
+        self.title_label = tk.CTkLabel(master=root, text="", font=tk.CTkFont(weight="bold"))
+        self.progress_bar = tk.CTkProgressBar(master=root, width=400, height=20)
         self.progress_bar.set(0)
-        self.status_label = tk.CTkLabel(master=root, text="")
+        self.status_label = tk.CTkLabel(master=root, text="", wraplength=GUI_WIDTH - 40)
 
         self.info_label.pack(pady=5)
         self.user_input.pack(pady=5)
         self.use_cookies_checkbox.pack(pady=6)
-        self.download_button.pack(pady=10)
-        self.progress_bar.pack(pady=6)
+        self.folder_frame.pack(pady=4)
+        self.folder_label.pack(side="left", padx=5)
+        self.change_folder_button.pack(side="left", padx=5)
+        self.open_folder_button.pack(side="left", padx=5)
+        self.download_button.pack(pady=8)
+        self.title_label.pack(pady=2)
+        self.progress_bar.pack(pady=4)
         self.status_label.pack(pady=4)
 
+        self._show_folder()
         self._init_ytdlp()
+
+    def _set_icon(self, window):
+        if sys.platform != "win32":
+            return
+        try:
+            window.iconbitmap(resource_path("icon.ico"))
+        except Exception:
+            pass  # a missing icon is no reason not to start
+
+    def _shorten(self, text, limit):
+        return text if len(text) <= limit else text[:limit - 3] + "..."
+
+    def _show_folder(self):
+        path = self.download_path
+        self.folder_label.configure(text="Save to: " + (path if len(path) <= 60 else "..." + path[-57:]))
+
+    def change_folder(self):
+        path = filedialog.askdirectory(parent=self.root, initialdir=self.download_path)
+        if not path:
+            return
+        self.download_path = os.path.normpath(path)
+        self._show_folder()
+        try:
+            save_download_path(self.download_path)
+        except OSError as e:
+            self.status_label.configure(text=f"Could not remember this folder: {e}")
+
+    def open_folder(self):
+        try:
+            if sys.platform == "win32":
+                os.startfile(self.download_path)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", self.download_path])
+        except OSError as e:
+            self.status_label.configure(text=f"Could not open the folder: {e}")
 
     def _init_ytdlp(self):
         if os.path.exists(YTDLP_EXE):
@@ -399,130 +670,171 @@ class Gui:
         self.root.after(200, poll)
 
     def start_extract(self):
-        if not self.user_input.get():
+        link = self.user_input.get().strip()
+        if not link:
             self.status_label.configure(text="Please insert a link")
+            return
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.status_label.configure(text="FFmpeg was not found. Install it and add it to your PATH (see the README), then restart the app.")
             return
 
         self.progress_bar.set(0)
+        self.title_label.configure(text="")
         self.download_button.configure(state="disabled")
-        self.downloader = Downloader()
-        self.link = self.user_input.get()
         self.use_cookies = bool(self.use_cookies_checkbox.get())
-        future = self.executor.submit(self.downloader.extract_data, self.link, self.cancel_event, self.use_cookies)
+        future = self.executor.submit(self.downloader.extract_data, link, self.cancel_event, self.use_cookies)
         self.is_extracting = True
 
-        dots = 0
         def check_future(dots):
             dots = (dots + 1) % 4
             self.status_label.configure(text=f"Extracting data{'.' * dots}")
-            if future.done():
-                self.is_extracting = False
-                if self.cancel_event.is_set():
-                    self.cancel_event.clear()
-                if self.message:
-                    self.close_messagebox()
-                try:
-                    resolutions, stream_map, output_path, duration, platform = future.result()
-                    self.platform = platform
-                    self.status_label.configure(text="")
-                    self.download_window(resolutions, stream_map, output_path, duration)
-                except Exception as e:
-                    self.status_label.configure(text=str(e))
-                    self.download_button.configure(state="normal")
-            else:
+            if not future.done():
                 self.root.after(500, lambda: check_future(dots))
+                return
 
-        self.root.after(500, lambda: check_future(dots))
-
-    def download_window(self, resolutions, stream_map, output_path, duration):
-        if not resolutions or not stream_map or not output_path:
-            self.status_label.configure(text=resolutions)
-            self.download_button.configure(state="normal")
-            return
-
-        video_title = os.path.basename(output_path)
-        toplevel_width = 200
-        toplevel_height = len(resolutions) * 70 + 20
-        left = (self.screen_width - toplevel_width) // 2
-        top = (self.screen_height - toplevel_height) // 2
-
-        download_toplevel = tk.CTkToplevel()
-        download_toplevel.title("Download")
-        download_toplevel.geometry(f"{toplevel_width}x{toplevel_height}+{left}+{top}")
-        download_toplevel.resizable(False, False)
-        download_toplevel.grab_set()
-        download_toplevel.protocol(
-            "WM_DELETE_WINDOW",
-            lambda: (download_toplevel.destroy(), self.download_button.configure(state="normal")),
-        )
-
-        for i, stream in enumerate(resolutions):
-            tk.CTkLabel(master=download_toplevel, text=stream).grid(row=i, column=0, padx=5, pady=20)
-            tk.CTkButton(
-                master=download_toplevel,
-                text="Download",
-                command=lambda s=stream: (
-                    download_toplevel.destroy(),
-                    self.status_label.configure(text=f"Starting to download {video_title}..."),
-                    self._start_download(stream_map, s, output_path, duration),
-                )
-            ).grid(row=i, column=1, padx=5, pady=20)
-
-    def _start_download(self, stream_map, stream, output_path, duration):
-        self.is_downloading = True
-        self.download_button.configure(text="Cancel download", state="normal", command=lambda: self.cancel_download(self.cancel_event))
-        future = self.executor.submit(
-            self.downloader.download_stream,
-            stream_map, stream, self.link, output_path,
-            self.progress_queue, self.cancel_event, duration, self.use_cookies, self.platform,
-        )
-        self.root.after(100, lambda: self.update_progress(future, self.progress_queue, stream, output_path))
-
-    def cancel_download(self, cancel_event):
-        cancel_event.set()
-        self.status_label.configure(text="Cancelling download...")
-
-    def update_progress(self, future, queue, stream, output_path):
-        if future.done():
-            self.is_downloading = False
+            self.is_extracting = False
+            self.cancel_event.clear()
             if self.message:
                 self.close_messagebox()
             try:
-                result = future.result()
-                if isinstance(result, DownloadCancelled):
-                    self.cancel_event.clear()
-                    self.status_label.configure(text="Download cancelled by user.")
-                    part_file = self.downloader.get_unique_filename(output_path, "mp3") + ".part"
-                    if os.path.exists(part_file):
-                        os.remove(part_file)
-                elif result == "Download completed.":
-                    self.status_label.configure(text="Download completed.")
-                    self.progress_bar.set(1)
-                else:
-                    self.status_label.configure(text=f"Error: {result}")
+                data = future.result()
             except Exception as e:
-                self.status_label.configure(text=f"Error: {e}")
-            self.download_button.configure(text="Download", state="normal", command=self.start_extract)
-            while not self.progress_queue.empty():
-                self.progress_queue.get()
+                data = {"error": str(e)}
+            if "error" in data:
+                self.status_label.configure(text=self._shorten(data["error"], 250))
+                self.download_button.configure(state="normal")
+            else:
+                self.status_label.configure(text="")
+                self.download_window(data)
+
+        self.root.after(500, lambda: check_future(0))
+
+    def _thumbnail_image(self, data):
+        if not data["thumbnail"]:
+            return None
+        try:
+            image = Image.open(io.BytesIO(data["thumbnail"]))
+            image.load()
+            scale = min(THUMBNAIL_SIZE[0] / image.width, THUMBNAIL_SIZE[1] / image.height)
+            size = (max(round(image.width * scale), 1), max(round(image.height * scale), 1))
+            return tk.CTkImage(light_image=image, size=size)
+        except Exception:
+            return None
+
+    def download_window(self, data):
+        options = data["options"]
+        any_conversion = any(option["needs_conversion"] for option in options)
+
+        window = tk.CTkToplevel()
+        window.title("Download")
+        window.resizable(False, False)
+        # customtkinter puts its own icon on new windows after 200 ms, so ours has to come later
+        window.after(300, lambda: self._set_icon(window))
+        window.protocol(
+            "WM_DELETE_WINDOW",
+            lambda: (window.destroy(), self.download_button.configure(state="normal")),
+        )
+
+        thumbnail = self._thumbnail_image(data)
+        if thumbnail:
+            tk.CTkLabel(master=window, text="", image=thumbnail).pack(pady=(12, 4))
+        tk.CTkLabel(
+            master=window, text=self._shorten(data["title"], 150),
+            font=tk.CTkFont(size=15, weight="bold"), wraplength=PICKER_WIDTH - 40,
+        ).pack(padx=20, pady=(8, 0))
+
+        details = [data["site"], format_duration(data["duration"])]
+        if data["playlist_count"] > 1:
+            details.append(f"first of {data['playlist_count']} videos at this link")
+        tk.CTkLabel(master=window, text="  |  ".join(d for d in details if d)).pack()
+
+        if any_conversion:
+            tk.CTkLabel(
+                master=window, wraplength=PICKER_WIDTH - 40, text_color=("gray35", "gray70"),
+                text="Resolutions with a format menu have no ready-made MP4. Converting to MP4 plays everywhere but can take "
+                     "long. MKV skips the conversion and is much faster, but some players may not open it.",
+            ).pack(padx=20, pady=(4, 0))
+
+        rows = tk.CTkScrollableFrame(master=window, width=PICKER_WIDTH - 50, height=min(len(options) * 40, 280))
+        rows.pack(padx=12, pady=12)
+        rows.grid_columnconfigure(0, weight=1)
+
+        def choose(option, container):
+            window.destroy()
+            self._start_download(data, option, container)
+
+        for i, option in enumerate(options):
+            tk.CTkLabel(master=rows, text=option["label"]).grid(row=i, column=0, padx=5, pady=6, sticky="w")
+            tk.CTkLabel(master=rows, text=format_size(option["size"])).grid(row=i, column=1, padx=5)
+
+            containers = {"MP4": "mp4", "MKV (faster)": "mkv"}
+            if option["needs_conversion"]:
+                menu = tk.CTkOptionMenu(master=rows, values=list(containers), width=120)
+                menu.set("MP4")
+                menu.grid(row=i, column=2, padx=5)
+                command = lambda o=option, m=menu: choose(o, containers[m.get()])
+            else:
+                tk.CTkLabel(master=rows, text="MP3" if option["kind"] == "audio" else "MP4", width=120).grid(row=i, column=2, padx=5)
+                command = lambda o=option: choose(o, "mp4")
+            tk.CTkButton(master=rows, text="Download", width=90, command=command).grid(row=i, column=3, padx=5)
+
+        window.update_idletasks()
+        left = (self.screen_width - window.winfo_reqwidth()) // 2
+        top = max((self.screen_height - window.winfo_reqheight()) // 2 - 30, 0)
+        window.geometry(f"+{left}+{top}")
+        window.grab_set()
+
+    def _start_download(self, data, option, container):
+        self.is_downloading = True
+        self.title_label.configure(text=self._shorten(data["title"], 85))
+        self.status_label.configure(text="Starting download...")
+        self.download_button.configure(text="Cancel download", state="normal", command=self.cancel_download)
+        self.change_folder_button.configure(state="disabled")
+        future = self.executor.submit(
+            self.downloader.download_stream,
+            data, option, container, self.download_path,
+            self.progress_queue, self.cancel_event, self.use_cookies,
+        )
+        self.root.after(100, lambda: self.update_progress(future))
+
+    def cancel_download(self):
+        self.cancel_event.set()
+        self.status_label.configure(text="Cancelling download...")
+        self.download_button.configure(state="disabled")
+
+    def update_progress(self, future):
+        latest = None
+        while not self.progress_queue.empty():
+            latest = self.progress_queue.get_nowait()
+
+        if not future.done():
+            if latest and not self.cancel_event.is_set():
+                stage, progress = latest
+                self.status_label.configure(text=f"{stage}...    {progress * 100:.1f}%")
+                self.progress_bar.set(progress)
+            self.root.after(100, lambda: self.update_progress(future))
+            return
+
+        self.is_downloading = False
+        # Also covers a cancel that came too late, which would otherwise stop the next download
+        self.cancel_event.clear()
+        if self.message:
+            self.close_messagebox()
+        try:
+            result = future.result()
+        except Exception as e:
+            result = {"error": str(e)}
+
+        if result.get("path"):
+            self.status_label.configure(text=f"Download completed: {self._shorten(os.path.basename(result['path']), 90)}")
+            self.progress_bar.set(1)
+        elif result.get("cancelled"):
+            self.status_label.configure(text="Download cancelled.")
+            self.progress_bar.set(0)
         else:
-            try:
-                while not queue.empty():
-                    progress = queue.get_nowait()
-                    if stream == "Audio":
-                        self.status_label.configure(text=f"Downloading audio...    {progress * 100:.2f}%")
-                    elif self.platform != "youtube":
-                        self.status_label.configure(text=f"Downloading...    {progress * 100:.2f}%")
-                    elif progress < DOWNLOAD_WEIGHT:
-                        self.status_label.configure(text=f"Downloading streams separately...    {progress * 100:.2f}%")
-                    elif progress == DOWNLOAD_WEIGHT:
-                        self.status_label.configure(text=f"Streams downloaded, waiting to merge...    {progress * 100:.2f}%")
-                    else:
-                        self.status_label.configure(text=f"Merging streams...    {progress * 100:.2f}%")
-                    self.progress_bar.set(progress)
-            except Exception as e:
-                print("Queue error:", e)
-            self.root.after(100, lambda: self.update_progress(future, queue, stream, output_path))
+            self.status_label.configure(text=self._shorten(f"Error: {result['error']}", 250))
+        self.download_button.configure(text="Download", state="normal", command=self.start_extract)
+        self.change_folder_button.configure(state="normal")
 
     def close_gui(self):
         active = [key for key, value in {"extraction": self.is_extracting, "download": self.is_downloading}.items() if value]
@@ -540,7 +852,7 @@ class Gui:
             )
             if not self.message_closed:
                 if self.message.get() == "Yes":
-                    self.cancel_download(self.cancel_event)
+                    self.cancel_event.set()
                     self.root.destroy()
         else:
             self.root.destroy()
@@ -554,6 +866,9 @@ class Gui:
 
 if __name__ == "__main__":
     freeze_support()
+    if sys.platform == "win32" and not getattr(sys, "frozen", False):
+        # Otherwise the taskbar shows Python's icon when running from source
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("video-downloader")
     root = tk.CTk()
     gui = Gui(root)
     root.mainloop()

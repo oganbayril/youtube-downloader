@@ -201,6 +201,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "ctkmessagebox" },
     { name = "customtkinter" },
+    { name = "pillow" },
     { name = "pyinstaller" },
 ]
 
@@ -208,5 +209,6 @@ dependencies = [
 requires-dist = [
     { name = "ctkmessagebox", specifier = ">=2.7" },
     { name = "customtkinter", specifier = ">=5.2.2" },
+    { name = "pillow", specifier = ">=11.2.1" },
     { name = "pyinstaller", specifier = ">=6.19.0" },
 ]
