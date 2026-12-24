@@ -4,7 +4,7 @@ A user-friendly video downloader with a modern GUI. It's built around YouTube, b
 
 ## Features
 
-- **Modern GUI**: Built with CustomTkinter for a clean, intuitive interface
+- **Modern GUI**: Built with CustomTkinter for a clean, intuitive interface that follows the light or dark mode of Windows
 - **Multiple Quality Options**: Choose from every resolution the video has, up to 4320p (8K), with estimated file sizes
 - **Video Preview**: See the title, thumbnail and duration before you download
 - **Fast Downloads**: Videos are only converted when there's no ready-made MP4, and you can skip that by choosing MKV
@@ -18,9 +18,9 @@ A user-friendly video downloader with a modern GUI. It's built around YouTube, b
 ## How It Works
 
 1. **Paste URL**: Simply paste a video URL into the input field
-2. **Extract Info**: Click download to extract video information and available formats
-3. **Choose Quality**: A new window opens showing all available resolutions and audio options
-4. **Download**: Click the button next to your preferred quality to start downloading
+2. **Find the Video**: Click **Find video** to see its title, thumbnail and available qualities
+3. **Choose Quality**: Click the resolution you want, or MP3 for just the sound
+4. **Download**: Click the download button
 5. **Monitor Progress**: Watch the progress bar and status updates as your file downloads
 
 ## System Requirements
@@ -97,15 +97,15 @@ The result is `dist/youtube-downloader.exe`.
 
 1. **Launch** the application
 2. **Paste** the video URL in the input field
-3. **Click Download** to extract video information
-4. **Select Quality** from the popup window. Some resolutions, usually 1440p and above on YouTube, have no ready-made MP4. For those you can choose:
+3. **Click Find video** (or press Enter)
+4. **Select a quality**. The best one that needs no converting is already selected. Some resolutions, usually 1440p and above on YouTube, have no ready-made MP4. For those you can choose:
    - **MP4** (default): converted after downloading, plays everywhere but can take long
-   - **MKV (faster)**: no conversion, but some players may not open it
+   - **MKV**: much faster because there's no conversion, but some players may not open it
 5. **Monitor Progress** through the progress bar and status messages. If the normal download method fails, the app automatically tries again with a backup method.
 
 ### Trimming
 
-Click **Trim...** in the popup window to load a small preview of the video. Then:
+Click **Trim...** next to the video to load a small preview of the video. Then:
 - Drag the blue handles, or type the times (`90`, `1:30` and `1:30.5` all work)
 - Fine-tune with the **-** / **+** buttons, one frame at a time. The arrow keys do the same for the handle you moved last, and jump a whole second with Shift
 - Click anywhere else on the timeline to look at that moment
@@ -131,7 +131,7 @@ If a link points to a video inside a playlist, only that video is downloaded. Li
 **Download fails:**
 - Check your internet connection
 - Verify the URL is correct and the video is publicly available
-- For age-restricted or private videos, sign in with Firefox and tick "Use Firefox cookies"
+- For age-restricted or private videos, sign in with Firefox and turn on "Firefox cookies"
 - Some videos may have restrictions that prevent downloading
 
 **Application won't start:**

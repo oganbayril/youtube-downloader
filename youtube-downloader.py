@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import tkinter
 import urllib.parse
 import urllib.request
 from multiprocessing import Manager, freeze_support
@@ -20,12 +21,12 @@ from tkinter import filedialog
 from CTkMessagebox import CTkMessagebox as messagebox
 from PIL import Image
 
+import theme
 from trim_window import SEEK_MARGIN, TrimWindow, format_time
 
 APP_NAME = "Video Downloader"
-GUI_WIDTH, GUI_HEIGHT = 700, 340
-PICKER_WIDTH = 600
-THUMBNAIL_SIZE = (320, 180)
+GUI_WIDTH, GUI_MAX_HEIGHT = 760, 560
+THUMBNAIL_SIZE = (208, 117)
 MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024
 
 # Share of the progress bar the download gets when the video has to be converted afterwards
@@ -227,12 +228,10 @@ def build_options(info, youtube):
         option = make_option(f"{tier}p", tiers[tier])
         width, height = option["width"], option["height"]
         if width and abs(width / height - 16 / 9) > 0.03:
-            option["label"] += f" ({width}x{height})"
+            option["dimensions"] = f"{width}x{height}"
         options.append(option)
 
-    if options:
-        options.insert(0, {**options[0], "label": f"Best available - {options[0]['label']}"})
-    elif videos:
+    if videos and not options:
         options.append(make_option("Best available", videos))
 
     audio_source = best_audio or next((f for f in reversed(videos) if f.get("acodec") != "none"), None)
@@ -279,7 +278,7 @@ class Downloader:
     def _error_message(self, output):
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         errors = [line for line in lines if line.startswith("ERROR:")]
-        return (errors or lines or ["yt-dlp failed."])[-1]
+        return (errors or lines or ["yt-dlp failed."])[-1].removeprefix("ERROR: ")
 
     def _kill(self, process):
         # yt-dlp.exe runs as a parent and a child process, and terminate() would only stop the parent
@@ -375,7 +374,7 @@ class Downloader:
                 "url": url,
                 "youtube": youtube,
                 "title": info.get("title") or "video",
-                "site": info.get("extractor_key") or "",
+                "site": "YouTube" if youtube else info.get("extractor_key") or "",
                 "duration": info.get("duration"),
                 "playlist_count": info.get("playlist_count") or 1,
                 "thumbnail": self._fetch_thumbnail(info.get("thumbnail")),
@@ -696,6 +695,8 @@ class Downloader:
 
 
 class Gui:
+    """One window: the link on top, the folder at the bottom, and between them a card that shows the current step."""
+
     def __init__(self, root):
         self.executor = concurrent.futures.ProcessPoolExecutor(max_workers=2)
         self.is_extracting = False
@@ -709,50 +710,61 @@ class Gui:
         self.use_cookies = False
         self.download_path = load_download_path()
         self.preview = None
+        # The video on screen and everything chosen for it
+        self.video = None
 
         self.root = root
         self.root.title(APP_NAME)
+        self.root.configure(fg_color=theme.BACKGROUND)
         self._set_icon(self.root)
-        root.protocol("WM_DELETE_WINDOW", self.close_gui)
-
-        self.screen_width = root.winfo_screenwidth()
-        self.screen_height = root.winfo_screenheight()
-
-        pos_left = (self.screen_width - GUI_WIDTH) // 2
-        pos_top = (self.screen_height - GUI_HEIGHT) // 2
-        self.root.geometry(f"{GUI_WIDTH}x{GUI_HEIGHT}+{pos_left}+{pos_top}")
+        self.root.protocol("WM_DELETE_WINDOW", self.close_gui)
         self.root.resizable(False, False)
+        pos_left = (root.winfo_screenwidth() - GUI_WIDTH) // 2
+        pos_top = max((root.winfo_screenheight() - GUI_MAX_HEIGHT) // 2, 0)
+        self.root.geometry(f"+{pos_left}+{pos_top}")
 
-        self.info_label = tk.CTkLabel(master=root, text="Video link (YouTube, X, Instagram and most other sites):")
-        self.user_input = tk.CTkEntry(master=root, placeholder_text="Insert link here", width=400)
-        self.use_cookies_checkbox = tk.CTkCheckBox(
-            master=root,
-            text="Use Firefox cookies (for age-restricted or private content)",
-        )
-        self.folder_frame = tk.CTkFrame(master=root, fg_color="transparent")
-        self.folder_label = tk.CTkLabel(master=self.folder_frame, text="")
-        self.change_folder_button = tk.CTkButton(master=self.folder_frame, text="Change", width=70, command=self.change_folder)
-        self.open_folder_button = tk.CTkButton(master=self.folder_frame, text="Open folder", width=90, command=self.open_folder)
-        self.download_button = tk.CTkButton(master=root, text="Download", command=self.start_extract)
-        self.title_label = tk.CTkLabel(master=root, text="", font=tk.CTkFont(weight="bold"))
-        self.progress_bar = tk.CTkProgressBar(master=root, width=400, height=20)
-        self.progress_bar.set(0)
-        self.status_label = tk.CTkLabel(master=root, text="", wraplength=GUI_WIDTH - 40)
+        # The window is as tall as its contents, this only sets the width
+        tk.CTkFrame(root, width=GUI_WIDTH, height=0, fg_color="transparent").pack()
+        self._build_header()
+        self.card = tk.CTkFrame(root, fg_color=theme.CARD, corner_radius=12)
+        self.card.pack(fill="x", padx=20)
+        self._build_footer()
 
-        self.info_label.pack(pady=5)
-        self.user_input.pack(pady=5)
-        self.use_cookies_checkbox.pack(pady=6)
-        self.folder_frame.pack(pady=4)
-        self.folder_label.pack(side="left", padx=5)
-        self.change_folder_button.pack(side="left", padx=5)
-        self.open_folder_button.pack(side="left", padx=5)
-        self.download_button.pack(pady=8)
-        self.title_label.pack(pady=2)
-        self.progress_bar.pack(pady=4)
-        self.status_label.pack(pady=4)
-
-        self._show_folder()
+        self._show_start()
         self._init_ytdlp()
+
+    # --- The parts that are always there ---
+
+    def _build_header(self):
+        header = tk.CTkFrame(self.root, fg_color="transparent")
+        header.pack(fill="x", padx=20, pady=(20, 14))
+        header.grid_columnconfigure(0, weight=1)
+        self.user_input = theme.entry(header, size=14, height=44, corner_radius=10, placeholder_text="Paste a video link")
+        self.user_input.grid(row=0, column=0, sticky="ew")
+        self.user_input.bind("<Return>", lambda event: self.start_extract())
+        self.paste_button = theme.button(header, "Paste", self.paste_link, width=70, height=44)
+        self.paste_button.grid(row=0, column=1, padx=8)
+        self.find_button = theme.button(header, "Find video", self.start_extract, accent=True, width=110, height=44)
+        self.find_button.grid(row=0, column=2)
+
+    def _build_footer(self):
+        footer = tk.CTkFrame(self.root, fg_color="transparent")
+        footer.pack(fill="x", padx=20, pady=14)
+        self.folder_label = theme.label(footer, size=12, color=theme.DIM_TEXT)
+        self.folder_label.pack(side="left", padx=(2, 10))
+        self.change_folder_button = theme.button(footer, "Change", self.change_folder, width=66, height=28)
+        self.change_folder_button.pack(side="left")
+        theme.button(footer, "Open", self.open_folder, width=56, height=28).pack(side="left", padx=6)
+        self.cookies_switch = theme.switch(footer, "Firefox cookies (for private or 18+ videos)")
+        self.cookies_switch.pack(side="right")
+        self._show_folder()
+
+    def _set_busy(self, busy, ready_for_link=True):
+        """Lock the header while something runs. Find is only red when it's the obvious next step."""
+        state = "disabled" if busy else "normal"
+        for widget in (self.user_input, self.paste_button, self.find_button):
+            widget.configure(state=state)
+        self.find_button.configure(**theme.button_colors(ready_for_link and not busy), font=theme.font(13, ready_for_link and not busy))
 
     def _set_icon(self, window):
         if sys.platform != "win32":
@@ -765,9 +777,18 @@ class Gui:
     def _shorten(self, text, limit):
         return text if len(text) <= limit else text[:limit - 3] + "..."
 
+    def paste_link(self):
+        try:
+            text = self.root.clipboard_get().strip()
+        except tkinter.TclError:
+            return  # nothing in there that could be a link
+        self.user_input.delete(0, "end")
+        self.user_input.insert(0, text)
+        self.user_input.focus_set()  # so Enter starts the search
+
     def _show_folder(self):
         path = self.download_path
-        self.folder_label.configure(text="Save to: " + (path if len(path) <= 60 else "..." + path[-57:]))
+        self.folder_label.configure(text=path if len(path) <= 34 else "..." + path[-31:])
 
     def change_folder(self):
         path = filedialog.askdirectory(parent=self.root, initialdir=self.download_path)
@@ -777,25 +798,245 @@ class Gui:
         self._show_folder()
         try:
             save_download_path(self.download_path)
-        except OSError as e:
-            self.status_label.configure(text=f"Could not remember this folder: {e}")
+        except OSError:
+            pass  # it still works for now, it just won't be remembered
 
     def open_folder(self):
+        self._open(self.download_path)
+
+    def _open(self, path):
         try:
             if sys.platform == "win32":
-                os.startfile(self.download_path)
+                os.startfile(path)
             else:
-                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", self.download_path])
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
         except OSError as e:
-            self.status_label.configure(text=f"Could not open the folder: {e}")
+            if self.note_label.winfo_exists():
+                self.note_label.configure(text=self._shorten(f"Could not open it: {e.strerror or e}", 60))
+
+    def _show_in_folder(self, path):
+        if sys.platform == "win32" and os.path.exists(path):
+            subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+        else:
+            self._open(os.path.dirname(path))
+
+    # --- What the card can show ---
+
+    def _clear_card(self):
+        for widget in self.card.winfo_children():
+            widget.destroy()
+
+    def _show_message(self, icon, title, text, color=theme.DIM_TEXT):
+        self._clear_card()
+        theme.icon(self.card, icon, 34, color).pack(pady=(44, 10))
+        theme.label(self.card, title, 16, True).pack()
+        self.note_label = theme.label(self.card, text, color=theme.DIM_TEXT, wraplength=GUI_WIDTH - 120)
+        self.note_label.pack(padx=20, pady=(2, 44))
+
+    def _show_start(self):
+        self._show_message(theme.ICON_DOWNLOAD, "Paste a link to get started", "YouTube, X, Instagram and most other sites")
+
+    def _show_error(self, title, error):
+        self._show_message(theme.ICON_WARNING, title, self._shorten(error, 300), theme.ACCENT)
+
+    def _show_working(self, title, cancel=None):
+        self._clear_card()
+        theme.label(self.card, title, 16, True).pack(pady=(60, 14))
+        bar = theme.progress_bar(self.card, width=260, mode="indeterminate")
+        bar.pack(pady=(0, 18 if cancel else 72))
+        bar.start()
+        if cancel:
+            theme.button(self.card, "Cancel", cancel).pack(pady=(0, 40))
+
+    def _show_heading(self):
+        """The thumbnail, title and details that stay the same in every step. Returns a frame for what goes below them."""
+        data = self.video["data"]
+        frame = tk.CTkFrame(self.card, fg_color="transparent")
+        frame.pack(fill="x", padx=16, pady=16)
+
+        picture = tk.CTkFrame(frame, width=THUMBNAIL_SIZE[0], height=THUMBNAIL_SIZE[1], corner_radius=10, fg_color=theme.FIELD)
+        picture.pack(side="left", anchor="n")
+        picture.pack_propagate(False)
+        if self.video["thumbnail"]:
+            wide = self.video["thumbnail"].cget("size")[0] >= THUMBNAIL_SIZE[0] - 2
+            if wide:
+                picture.configure(fg_color="transparent")
+            tk.CTkLabel(picture, text="", image=self.video["thumbnail"]).pack(expand=True)
+        else:
+            theme.icon(picture, theme.ICON_VIDEO, 30).pack(expand=True)
+
+        text = tk.CTkFrame(frame, fg_color="transparent")
+        text.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        theme.label(
+            text, self._shorten(data["title"], 120), 16, True, wraplength=GUI_WIDTH - THUMBNAIL_SIZE[0] - 100, justify="left", anchor="w",
+        ).pack(fill="x")
+        details = [data["site"], format_duration(data["duration"])]
+        if data["playlist_count"] > 1:
+            details.append(f"First of {data['playlist_count']} videos at this link")
+        self._add_details(text, details)
+        return text
+
+    def _add_details(self, master, details):
+        theme.label(master, "   \u00b7   ".join(d for d in details if d), color=theme.DIM_TEXT, anchor="w").pack(fill="x", pady=(2, 0))
+
+    def _show_video(self):
+        """Pick a quality, and optionally a part of the video."""
+        self._clear_card()
+        video = self.video
+        options = video["data"]["options"]
+        text = self._show_heading()
+
+        if any(option["kind"] == "video" for option in options):
+            row = tk.CTkFrame(text, fg_color="transparent")
+            row.pack(fill="x", pady=(8, 0))
+            theme.button(row, "Trim...", self._open_trim, width=80, height=30).pack(side="left")
+            theme.label(row, self._trim_text() or "Whole video", color=theme.DIM_TEXT).pack(side="left", padx=10)
+
+        columns = 5 if len(options) in (5, 9, 10) else 4
+        if len(options) > 4 * columns:
+            tiles = tk.CTkScrollableFrame(self.card, fg_color="transparent", height=280)
+        else:
+            tiles = tk.CTkFrame(self.card, fg_color="transparent")
+        tiles.pack(fill="x", padx=12)
+        for column in range(columns):
+            tiles.grid_columnconfigure(column, weight=1, uniform="tiles")
+        self.tiles = []
+        for index, option in enumerate(options):
+            tile = self._make_tile(tiles, option)
+            tile.grid(row=index // columns, column=index % columns, sticky="ew", padx=4, pady=4)
+            self.tiles.append((tile, option))
+
+        bottom = tk.CTkFrame(self.card, fg_color="transparent")
+        bottom.pack(fill="x", padx=16, pady=(8, 16))
+        self.download_button = theme.button(bottom, "Download", self._start_download, accent=True, width=170, height=42)
+        self.download_button.pack(side="right")
+        choices = tk.CTkFrame(bottom, fg_color="transparent")
+        choices.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.container_choice = theme.segmented(choices, ["MP4", "MKV"], self._choose_container)
+        self.fast_switch = theme.switch(choices, "Fast cut", self._choose_fast)
+        self.note_label = theme.label(choices, color=theme.DIM_TEXT, anchor="w", justify="left", wraplength=GUI_WIDTH - 270)
+        self.note_label.pack(fill="x")
+        self._choose_option(video["option"])
+
+    def _make_tile(self, master, option):
+        tile = tk.CTkFrame(master, width=10, height=62, corner_radius=10, border_width=1, cursor="hand2")
+        tile.pack_propagate(False)
+        name = {"Audio only": "MP3  Audio", "2160p": "2160p  4K", "4320p": "4320p  8K"}.get(option["label"], option["label"])
+        size = format_size(option["size"] and option["size"] * self._selected_share())
+        details = "  ".join(d for d in (option.get("dimensions"), size) if d) or "Size unknown"
+        labels = theme.label(tile, name, 14, True), theme.label(tile, details, 12, color=theme.DIM_TEXT, height=16)
+        labels[0].pack(pady=(9, 0))
+        labels[1].pack()
+        for widget in (tile, *labels):
+            widget.bind("<Button-1>", lambda event: self._choose_option(option))
+        return tile
+
+    def _choose_option(self, chosen):
+        self.video["option"] = chosen
+        for tile, option in self.tiles:
+            selected = option is chosen
+            tile.configure(
+                fg_color=theme.ACCENT_SOFT if selected else theme.FIELD,
+                border_color=theme.ACCENT if selected else theme.LINE,
+                border_width=2 if selected else 1,
+            )
+        name = {"Audio only": "MP3", "Best available": ""}.get(chosen["label"], chosen["label"])
+        self.download_button.configure(text=f"Download {name}".strip())
+        self._show_choices()
+
+    def _choose_container(self, value):
+        self.video["container"] = value.lower()
+        self._show_choices()
+
+    def _choose_fast(self):
+        self.video["fast_cut"] = bool(self.fast_switch.get())
+        self._show_choices()
+
+    def _show_choices(self):
+        """Only show the choices that matter for the chosen quality, and explain them."""
+        option, trimmed = self.video["option"], bool(self.video["trim"])
+        self.container_choice.pack_forget()
+        self.fast_switch.pack_forget()
+
+        if option["kind"] == "audio":
+            note = "Only the selected part, saved as an MP3" if trimmed else "Just the sound, saved as an MP3"
+        elif option["needs_conversion"]:
+            self.container_choice.set(self.video["container"].upper())
+            self.container_choice.pack(anchor="w", pady=(0, 4), before=self.note_label)
+            if self.video["container"] == "mp4":
+                note = "Plays everywhere, but needs converting, which can take long"
+            else:
+                note = "Much faster, but some players may not open it" + (". Can start a few seconds early" if trimmed else "")
+        elif trimmed:
+            if self.video["fast_cut"]:
+                self.fast_switch.select()
+            else:
+                self.fast_switch.deselect()
+            self.fast_switch.pack(anchor="w", pady=(0, 2), before=self.note_label)
+            note = ("No converting, but some players may show extra seconds at the start" if self.video["fast_cut"]
+                    else "Exact cut, the selected part gets converted")
+        else:
+            note = "Ready-made MP4, no converting needed"
+        self.note_label.configure(text=note)
+
+    def _show_progress(self):
+        self._clear_card()
+        self._add_details(self._show_heading(), self._download_details())
+        self.progress_bar = theme.progress_bar(self.card)
+        self.progress_bar.set(0)
+        self.progress_bar.pack(fill="x", padx=16, pady=(0, 8))
+        row = tk.CTkFrame(self.card, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(0, 16))
+        self.status_label = theme.label(row, "Starting download")
+        self.status_label.pack(side="left")
+        self.percent_label = theme.label(row, bold=True)
+        self.percent_label.pack(side="left", padx=10)
+        self.cancel_button = theme.button(row, "Cancel", self.cancel_download)
+        self.cancel_button.pack(side="right")
+
+    def _show_done(self, path):
+        self._clear_card()
+        self._add_details(self._show_heading(), self._download_details(os.path.getsize(path)))
+        row = tk.CTkFrame(self.card, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(0, 16))
+        theme.icon(row, theme.ICON_CHECK, 16, theme.ACCENT).pack(side="left")
+        folder = os.path.basename(os.path.dirname(path)) or os.path.dirname(path)
+        self.note_label = theme.label(row, f"Saved to {self._shorten(folder, 40)}", 14, True)
+        self.note_label.pack(side="left", padx=8)
+        theme.button(row, "Play", lambda: self._open(path), accent=True).pack(side="right")
+        theme.button(row, "Show in folder", lambda: self._show_in_folder(path), width=120).pack(side="right", padx=8)
+
+    def _show_failed(self, error):
+        self._show_error("The download didn't work", error)
+        self.note_label.pack_configure(pady=(2, 14))
+        theme.button(self.card, "Back", self._show_video).pack(pady=(0, 36))
+
+    def _download_details(self, size=None):
+        option = self.video["option"]
+        if option["kind"] == "audio":
+            details = ["MP3"]
+        else:
+            details = [option["label"], self.video["container"].upper() if option["needs_conversion"] else "MP4"]
+        size_text = format_size(size or (option["size"] and option["size"] * self._selected_share()))
+        return [*details, size_text.lstrip("~") if size else size_text, self._trim_text()]
+
+    def _trim_text(self):
+        trim = self.video["trim"]
+        return f"{format_time(trim[0])} to {format_time(trim[1])}" if trim else ""
+
+    def _selected_share(self):
+        trim = self.video["trim"]
+        return (trim[1] - trim[0]) / self.video["duration"] if trim else 1
+
+    # --- Setting up yt-dlp ---
 
     def _init_ytdlp(self):
         if os.path.exists(YTDLP_EXE):
             threading.Thread(target=update_ytdlp, daemon=True).start()
             return
 
-        self.download_button.configure(state="disabled")
-        self.status_label.configure(text="Setting up yt-dlp...")
+        self._set_busy(True)
+        self._show_working("Setting up, this is only needed once")
         outcome = {}
 
         def worker():
@@ -810,39 +1051,41 @@ class Gui:
         def poll():
             if thread.is_alive():
                 self.root.after(200, poll)
-                return
-            if "error" in outcome:
-                self.status_label.configure(text=f"Failed to set up yt-dlp: {outcome['error']}")
+            elif "error" in outcome:
+                self._show_error("Setting up yt-dlp didn't work", f"{outcome['error']}\nRestart the app to try again.")
             else:
-                self.status_label.configure(text="")
-                self.download_button.configure(state="normal")
+                self._set_busy(False)
+                self._show_start()
 
         self.root.after(200, poll)
 
+    # --- Finding a video ---
+
     def start_extract(self):
+        if self.is_extracting or self.is_downloading or self.find_button.cget("state") == "disabled":
+            return
         link = self.user_input.get().strip()
         if not link:
-            self.status_label.configure(text="Please insert a link")
+            self.user_input.focus_set()
             return
+        self._discard_preview()
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-            self.status_label.configure(text="FFmpeg was not found. Install it and add it to your PATH (see the README), then restart the app.")
+            self._show_error("FFmpeg was not found", "Install it and add it to your PATH (see the README), then restart the app.")
             return
 
-        self.progress_bar.set(0)
-        self.title_label.configure(text="")
-        self.download_button.configure(state="disabled")
-        self.use_cookies = bool(self.use_cookies_checkbox.get())
-        future = self.executor.submit(self.downloader.extract_data, link, self.cancel_event, self.use_cookies)
         self.is_extracting = True
+        self._set_busy(True)
+        self._show_working("Looking up the video", self.cancel_event.set)
+        self.use_cookies = bool(self.cookies_switch.get())
+        future = self.executor.submit(self.downloader.extract_data, link, self.cancel_event, self.use_cookies)
 
-        def check_future(dots):
-            dots = (dots + 1) % 4
-            self.status_label.configure(text=f"Extracting data{'.' * dots}")
+        def check_future():
             if not future.done():
-                self.root.after(500, lambda: check_future(dots))
+                self.root.after(100, check_future)
                 return
 
             self.is_extracting = False
+            cancelled = self.cancel_event.is_set()
             self.cancel_event.clear()
             if self.message:
                 self.close_messagebox()
@@ -850,128 +1093,43 @@ class Gui:
                 data = future.result()
             except Exception as e:
                 data = {"error": str(e)}
-            if "error" in data:
-                self.status_label.configure(text=self._shorten(data["error"], 250))
-                self.download_button.configure(state="normal")
+            self._set_busy(False, ready_for_link="error" in data)
+            if cancelled and "error" in data:
+                self._show_start()
+            elif "error" in data:
+                self._show_error("That link didn't work", data["error"])
             else:
-                self.status_label.configure(text="")
-                self.download_window(data)
+                self._open_video(data)
 
-        self.root.after(500, lambda: check_future(0))
+        self.root.after(100, check_future)
 
-    def _thumbnail_image(self, data):
-        if not data["thumbnail"]:
-            return None
-        try:
-            image = Image.open(io.BytesIO(data["thumbnail"]))
-            image.load()
-            scale = min(THUMBNAIL_SIZE[0] / image.width, THUMBNAIL_SIZE[1] / image.height)
-            size = (max(round(image.width * scale), 1), max(round(image.height * scale), 1))
-            return tk.CTkImage(light_image=image, size=size)
-        except Exception:
-            return None
+    def _open_video(self, data):
+        thumbnail = None
+        if data["thumbnail"]:
+            try:
+                thumbnail = theme.rounded_image(Image.open(io.BytesIO(data["thumbnail"])), THUMBNAIL_SIZE)
+            except Exception:
+                pass  # not a picture we can show
+        # Start with the best quality that doesn't need converting
+        ready = [option for option in data["options"] if option["kind"] == "video" and not option["needs_conversion"]]
+        self.video = {
+            "data": data,
+            "thumbnail": thumbnail,
+            "option": (ready or data["options"])[0],
+            "container": "mp4",
+            "trim": None,
+            "duration": data["duration"],
+            "fast_cut": False,
+        }
+        self._show_video()
 
-    def download_window(self, data):
-        options = data["options"]
-        any_conversion = any(option["needs_conversion"] for option in options)
+    # --- Trimming ---
 
-        window = tk.CTkToplevel()
-        window.title("Download")
-        window.resizable(False, False)
-        # customtkinter puts its own icon on new windows after 200 ms, so ours has to come later
-        window.after(300, lambda: self._set_icon(window))
-        window.protocol(
-            "WM_DELETE_WINDOW",
-            lambda: (window.destroy(), self._discard_preview(), self.download_button.configure(state="normal")),
-        )
-
-        thumbnail = self._thumbnail_image(data)
-        if thumbnail:
-            tk.CTkLabel(master=window, text="", image=thumbnail).pack(pady=(12, 4))
-        tk.CTkLabel(
-            master=window, text=self._shorten(data["title"], 150),
-            font=tk.CTkFont(size=15, weight="bold"), wraplength=PICKER_WIDTH - 40,
-        ).pack(padx=20, pady=(8, 0))
-
-        details = [data["site"], format_duration(data["duration"])]
-        if data["playlist_count"] > 1:
-            details.append(f"first of {data['playlist_count']} videos at this link")
-        tk.CTkLabel(master=window, text="  |  ".join(d for d in details if d)).pack()
-
-        format_note = ("Resolutions with a format menu have no ready-made MP4. Converting to MP4 plays everywhere but can take "
-                       "long. MKV skips the conversion and is much faster, but some players may not open it.")
-        if any_conversion:
-            format_label = tk.CTkLabel(
-                master=window, wraplength=PICKER_WIDTH - 40, text_color=("gray35", "gray70"), text=format_note,
-            )
-            format_label.pack(padx=20, pady=(4, 0))
-
-        selection = {"trim": None}
-        size_labels = []
-        fast_cut = tk.CTkCheckBox(master=window, text="Fast cut (no converting, but may show a few extra seconds at the start)")
-
-        def show_trim(trim, duration):
-            selection["trim"] = trim
-            share = (trim[1] - trim[0]) / duration if trim else 1
-            for label, option in size_labels:
-                label.configure(text=format_size(option["size"] and option["size"] * share))
-            if any_conversion:
-                format_label.configure(text=format_note + (" Trimmed MKVs can start a few seconds early." if trim else ""))
-            if trim:
-                trim_label.configure(text=f"{format_time(trim[0])}  to  {format_time(trim[1])}")
-                fast_cut.pack(pady=(6, 0), after=trim_frame)
-            else:
-                trim_label.configure(text="Whole video")
-                fast_cut.pack_forget()
-
-        if any(option["kind"] == "video" for option in options):
-            trim_frame = tk.CTkFrame(master=window, fg_color="transparent")
-            trim_frame.pack(pady=(8, 0))
-            trim_label = tk.CTkLabel(master=trim_frame, text="Whole video")
-            trim_label.pack(side="left", padx=8)
-            tk.CTkButton(
-                master=trim_frame, text="Trim...", width=80,
-                command=lambda: self._open_trim(window, data, selection["trim"], show_trim),
-            ).pack(side="left")
-
-        rows = tk.CTkScrollableFrame(master=window, width=PICKER_WIDTH - 50, height=min(len(options) * 40, 280))
-        rows.pack(padx=12, pady=12)
-        rows.grid_columnconfigure(0, weight=1)
-
-        def choose(option, container):
-            fast = bool(fast_cut.get())
-            window.destroy()
-            self._discard_preview()
-            self._start_download(data, option, container, selection["trim"], fast)
-
-        for i, option in enumerate(options):
-            tk.CTkLabel(master=rows, text=option["label"]).grid(row=i, column=0, padx=5, pady=6, sticky="w")
-            size_label = tk.CTkLabel(master=rows, text=format_size(option["size"]))
-            size_label.grid(row=i, column=1, padx=5)
-            size_labels.append((size_label, option))
-
-            containers = {"MP4": "mp4", "MKV (faster)": "mkv"}
-            if option["needs_conversion"]:
-                menu = tk.CTkOptionMenu(master=rows, values=list(containers), width=120)
-                menu.set("MP4")
-                menu.grid(row=i, column=2, padx=5)
-                command = lambda o=option, m=menu: choose(o, containers[m.get()])
-            else:
-                tk.CTkLabel(master=rows, text="MP3" if option["kind"] == "audio" else "MP4", width=120).grid(row=i, column=2, padx=5)
-                command = lambda o=option: choose(o, "mp4")
-            tk.CTkButton(master=rows, text="Download", width=90, command=command).grid(row=i, column=3, padx=5)
-
-        window.update_idletasks()
-        left = (self.screen_width - window.winfo_reqwidth()) // 2
-        top = max((self.screen_height - window.winfo_reqheight()) // 2 - 30, 0)
-        window.geometry(f"+{left}+{top}")
-        window.grab_set()
-
-    def _open_trim(self, window, data, trim, on_done):
+    def _open_trim(self):
         if self.preview and self.preview["future"].done() and "error" in self._preview_state():
             self._discard_preview()
         if not self.preview:
-            # Kept until the download window closes, so trimming again doesn't load it again
+            # Kept until another video or a download is started, so trimming again doesn't load it again
             preview = {
                 "dir": tempfile.mkdtemp(prefix="video-downloader-preview-"),
                 "queue": self.manager.Queue(),
@@ -979,10 +1137,16 @@ class Gui:
                 "progress": ("Loading preview...", 0),
             }
             preview["future"] = self.executor.submit(
-                self.downloader.fetch_preview, data, preview["dir"], preview["queue"], preview["cancel"], self.use_cookies,
+                self.downloader.fetch_preview, self.video["data"], preview["dir"], preview["queue"], preview["cancel"], self.use_cookies,
             )
             self.preview = preview
-        TrimWindow(window, self._shorten(data["title"], 60), self._preview_state, trim, on_done, self._set_icon)
+
+        def on_done(trim, duration):
+            self.video.update(trim=trim, duration=duration)
+            self._show_video()
+
+        title = self._shorten(self.video["data"]["title"], 60)
+        TrimWindow(self.root, title, self._preview_state, self.video["trim"], on_done, self._set_icon)
 
     def _preview_state(self):
         preview = self.preview
@@ -1007,23 +1171,29 @@ class Gui:
 
         threading.Thread(target=clean_up).start()
 
-    def _start_download(self, data, option, container, trim=None, fast_cut=False):
+    # --- Downloading ---
+
+    def _start_download(self):
+        video = self.video
+        option = video["option"]
+        self._discard_preview()
+        self.root.focus_set()  # so the empty link field shows its hint again afterwards
         self.is_downloading = True
-        self.title_label.configure(text=self._shorten(data["title"], 85))
-        self.status_label.configure(text="Starting download...")
-        self.download_button.configure(text="Cancel download", state="normal", command=self.cancel_download)
+        self._set_busy(True)
         self.change_folder_button.configure(state="disabled")
+        self._show_progress()
         future = self.executor.submit(
             self.downloader.download_stream,
-            data, option, container, self.download_path,
-            self.progress_queue, self.cancel_event, self.use_cookies, trim, fast_cut,
+            video["data"], option, video["container"] if option["needs_conversion"] else "mp4", self.download_path,
+            self.progress_queue, self.cancel_event, self.use_cookies, video["trim"], video["fast_cut"],
         )
         self.root.after(100, lambda: self.update_progress(future))
 
     def cancel_download(self):
         self.cancel_event.set()
-        self.status_label.configure(text="Cancelling download...")
-        self.download_button.configure(state="disabled")
+        self.status_label.configure(text="Cancelling")
+        self.percent_label.configure(text="")
+        self.cancel_button.configure(state="disabled")
 
     def update_progress(self, future):
         latest = None
@@ -1033,7 +1203,8 @@ class Gui:
         if not future.done():
             if latest and not self.cancel_event.is_set():
                 stage, progress = latest
-                self.status_label.configure(text=f"{stage}...    {progress * 100:.1f}%")
+                self.status_label.configure(text=stage)
+                self.percent_label.configure(text=f"{progress * 100:.0f}%")
                 self.progress_bar.set(progress)
             self.root.after(100, lambda: self.update_progress(future))
             return
@@ -1048,31 +1219,44 @@ class Gui:
         except Exception as e:
             result = {"error": str(e)}
 
-        if result.get("path"):
-            self.status_label.configure(text=f"Download completed: {self._shorten(os.path.basename(result['path']), 90)}")
-            self.progress_bar.set(1)
-        elif result.get("cancelled"):
-            self.status_label.configure(text="Download cancelled.")
-            self.progress_bar.set(0)
-        else:
-            self.status_label.configure(text=self._shorten(f"Error: {result['error']}", 250))
-        self.download_button.configure(text="Download", state="normal", command=self.start_extract)
         self.change_folder_button.configure(state="normal")
+        self._set_busy(False, ready_for_link="path" in result)
+        if "path" in result:
+            self.user_input.delete(0, "end")
+            self._show_done(result["path"])
+        elif "cancelled" in result:
+            self._show_video()
+        else:
+            self._show_failed(result["error"])
+
+    # --- Closing ---
 
     def close_gui(self):
-        active = [key for key, value in {"extraction": self.is_extracting, "download": self.is_downloading}.items() if value]
+        active = "search" if self.is_extracting else "download" if self.is_downloading else None
 
         if active:
             self.message_closed = False
+            mode = 1 if tk.get_appearance_mode() == "Dark" else 0
             self.message = messagebox(
+                master=self.root,
                 title="Are you sure?",
-                message=f"Do you want to stop the {active[0]} and close the application?",
+                message=f"Do you want to stop the {active} and close the app?",
                 icon="question",
                 option_1="No",
                 option_2="Yes",
                 sound=True,
                 option_focus=1,
+                font=("Segoe UI", 13),
+                corner_radius=12,
+                fg_color=theme.CARD[mode],
+                bg_color=theme.BACKGROUND[mode],
+                title_color=theme.TEXT[mode],
+                text_color=theme.TEXT[mode],
+                button_color=theme.ACCENT[mode],
+                button_hover_color=theme.ACCENT_HOVER[mode],
+                button_text_color=theme.WHITE,
             )
+            self.message.button_1.configure(**theme.button_colors(accent=False))
             if not self.message_closed:
                 if self.message.get() == "Yes":
                     self.cancel_event.set()

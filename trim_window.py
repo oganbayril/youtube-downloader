@@ -13,6 +13,8 @@ import tkinter
 import customtkinter as tk
 from PIL import Image, ImageTk
 
+import theme
+
 POPEN_FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
 PREVIEW_BOX = (640, 360)
@@ -291,7 +293,7 @@ class TrimWindow(tk.CTkToplevel):
     """
 
     def __init__(self, parent, title, poll_preview, trim, on_done, set_icon):
-        super().__init__(parent)
+        super().__init__(parent, fg_color=theme.BACKGROUND)
         self.title(f"Trim - {title}")
         self.resizable(False, False)
         self.after(300, lambda: set_icon(self))
@@ -310,9 +312,9 @@ class TrimWindow(tk.CTkToplevel):
         self._active = "start"
         self._closed = False
 
-        self._loading_label = tk.CTkLabel(master=self, text="Loading preview...", width=440, wraplength=420)
+        self._loading_label = theme.label(self, "Loading preview...", width=440, wraplength=420)
         self._loading_label.pack(padx=20, pady=(20, 8))
-        self._loading_bar = tk.CTkProgressBar(master=self, width=400, height=16)
+        self._loading_bar = theme.progress_bar(self, width=400)
         self._loading_bar.set(0)
         self._loading_bar.pack(padx=20, pady=(0, 20))
         self._center()
@@ -368,7 +370,7 @@ class TrimWindow(tk.CTkToplevel):
 
         self._canvas = tkinter.Canvas(
             self, width=self._strip_width + 2 * self._handle_width, height=self._strip_height,
-            bg="#1a1a1a", highlightthickness=0, cursor="hand2",
+            bg=self._apply_appearance_mode(theme.BACKGROUND), highlightthickness=0, cursor="hand2",
         )
         self._canvas.pack()
         self._canvas.bind("<Button-1>", self._press)
@@ -382,20 +384,16 @@ class TrimWindow(tk.CTkToplevel):
         for column, which in ((0, "start"), (2, "end")):
             self._make_time_controls(times, which).grid(row=0, column=column)
 
-        self._length_label = tk.CTkLabel(master=self, text="")
+        self._length_label = theme.label(self, color=theme.DIM_TEXT)
         self._length_label.pack()
 
         buttons = tk.CTkFrame(master=self, fg_color="transparent")
         buttons.pack(fill="x", padx=16, pady=(4, 14))
-        self._play_button = tk.CTkButton(master=buttons, text="Play selection", width=130, command=self._toggle_play)
+        self._play_button = theme.button(buttons, "Play selection", self._toggle_play, width=130)
         self._play_button.pack(side="left")
-        tk.CTkButton(master=buttons, text="Done", width=90, command=self._done).pack(side="right")
-        tk.CTkButton(
-            master=buttons, text="Cancel", width=90, command=self.close, fg_color="gray40", hover_color="gray30",
-        ).pack(side="right", padx=8)
-        tk.CTkButton(
-            master=buttons, text="Whole video", width=100, command=self._reset, fg_color="gray40", hover_color="gray30",
-        ).pack(side="right")
+        theme.button(buttons, "Done", self._done, accent=True).pack(side="right")
+        theme.button(buttons, "Cancel", self.close).pack(side="right", padx=8)
+        theme.button(buttons, "Whole video", self._reset, width=100).pack(side="right")
 
         self.bind("<Left>", lambda event: self._key_step(-self._frame))
         self.bind("<Right>", lambda event: self._key_step(self._frame))
@@ -411,14 +409,14 @@ class TrimWindow(tk.CTkToplevel):
 
     def _make_time_controls(self, master, which):
         frame = tk.CTkFrame(master=master, fg_color="transparent")
-        tk.CTkLabel(master=frame, text=which.capitalize()).pack(side="left", padx=(0, 6))
+        theme.label(frame, which.capitalize(), bold=True).pack(side="left", padx=(0, 6))
 
         def step_button(text, seconds, width):
-            tk.CTkButton(master=frame, text=text, width=width, command=lambda: self._step(which, seconds)).pack(side="left", padx=2)
+            theme.button(frame, text, lambda: self._step(which, seconds), width=width, height=30).pack(side="left", padx=2)
 
         step_button("-1s", -1, 36)
         step_button("-", -self._frame, 28)
-        entry = tk.CTkEntry(master=frame, width=88, justify="center")
+        entry = theme.entry(frame, width=88, height=30, justify="center")
         entry.pack(side="left", padx=2)
         entry.bind("<Return>", lambda event: (self._read_entry(which), self.focus_set()))
         entry.bind("<FocusOut>", lambda event: self._read_entry(which))
@@ -502,12 +500,13 @@ class TrimWindow(tk.CTkToplevel):
     def _show_selection(self):
         canvas, height, handle = self._canvas, self._strip_height, self._handle_width
         start, end = self._x(self._start), self._x(self._end)
+        accent = self._apply_appearance_mode(theme.ACCENT)
         canvas.delete("selection")
-        canvas.create_rectangle(handle, 0, start, height, fill="black", stipple="gray75", width=0, tags="selection")
-        canvas.create_rectangle(end, 0, self._x(self._duration), height, fill="black", stipple="gray75", width=0, tags="selection")
-        canvas.create_rectangle(start, 1, end, height - 2, outline="#1f6aa5", width=3, tags="selection")
+        canvas.create_rectangle(handle, 0, start, height, fill="black", stipple="gray50", width=0, tags="selection")
+        canvas.create_rectangle(end, 0, self._x(self._duration), height, fill="black", stipple="gray50", width=0, tags="selection")
+        canvas.create_rectangle(start, 1, end, height - 2, outline=accent, width=3, tags="selection")
         for left in (start - handle, end):
-            canvas.create_rectangle(left, 0, left + handle, height, fill="#1f6aa5", width=0, tags="selection")
+            canvas.create_rectangle(left, 0, left + handle, height, fill=accent, width=0, tags="selection")
             canvas.create_line(left + handle / 2, height * 0.3, left + handle / 2, height * 0.7, fill="white", width=2, tags="selection")
 
         for which, seconds in (("start", self._start), ("end", self._end)):
@@ -618,5 +617,4 @@ class TrimWindow(tk.CTkToplevel):
         self.grab_release()
         self.destroy()
         if self._parent.winfo_exists():
-            self._parent.grab_set()
             self._parent.focus_set()
