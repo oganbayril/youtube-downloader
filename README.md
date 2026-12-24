@@ -9,6 +9,7 @@ A user-friendly video downloader with a modern GUI. It's built around YouTube, b
 - **Video Preview**: See the title, thumbnail and duration before you download
 - **Fast Downloads**: Videos are only converted when there's no ready-made MP4, and you can skip that by choosing MKV
 - **Audio Downloads**: Download audio-only files in MP3 format
+- **Trimming**: Pick the start and end on a preview with sound, and download only that part
 - **Choose Your Folder**: Save to any folder, and the app remembers it
 - **Real-time Progress Tracking**: Visual progress bar with detailed status updates
 - **Safe Operation**: Confirmation dialogs prevent accidental interruption during downloads
@@ -101,6 +102,16 @@ The result is `dist/youtube-downloader.exe`.
    - **MP4** (default): converted after downloading, plays everywhere but can take long
    - **MKV (faster)**: no conversion, but some players may not open it
 5. **Monitor Progress** through the progress bar and status messages. If the normal download method fails, the app automatically tries again with a backup method.
+
+### Trimming
+
+Click **Trim...** in the popup window to load a small preview of the video. Then:
+- Drag the blue handles, or type the times (`90`, `1:30` and `1:30.5` all work)
+- Fine-tune with the **-** / **+** buttons, one frame at a time. The arrow keys do the same for the handle you moved last, and jump a whole second with Shift
+- Click anywhere else on the timeline to look at that moment
+- Click **Play selection** to check it, then **Done**
+
+Trimmed videos start and end on the exact frame, which means converting the selected part. **Fast cut** skips that, but some players may show a few extra seconds at the start. Trimmed MKV files can also start a few seconds early.
 
 If a link points to a video inside a playlist, only that video is downloaded. Links to a whole playlist aren't supported.
 

@@ -20,6 +20,8 @@ from tkinter import filedialog
 from CTkMessagebox import CTkMessagebox as messagebox
 from PIL import Image
 
+from trim_window import SEEK_MARGIN, TrimWindow, format_time
+
 APP_NAME = "Video Downloader"
 GUI_WIDTH, GUI_HEIGHT = 700, 340
 PICKER_WIDTH = 600
@@ -31,6 +33,13 @@ DOWNLOAD_WEIGHT = 0.3
 # Share of the download itself that belongs to the video stream, the rest is audio
 VIDEO_SHARE = 0.9
 MP3_KBPS = 192
+
+# The trim preview only has to be good enough to recognize the frames
+PREVIEW_PIXELS = 640 * 360
+LONG_VIDEO_SECONDS = 30 * 60
+LONG_PREVIEW_PIXELS = 426 * 240
+# Give up on fetching just the selected part when nothing arrives for this many seconds
+STALL_TIMEOUT = 30
 
 # Original language first, then whatever plays everywhere without converting: H.264, no HDR, stereo AAC
 FORMAT_SORT = "lang,vcodec:h264,hdr:sdr,channels:2,acodec:aac"
@@ -238,6 +247,15 @@ def build_options(info, youtube):
     return options
 
 
+def pick_preview_option(data):
+    """The row to use for the trim preview: the best one that's small enough, or else the smallest."""
+    limit = LONG_PREVIEW_PIXELS if (data["duration"] or 0) > LONG_VIDEO_SECONDS else PREVIEW_PIXELS
+    videos = [o for o in data["options"] if o["kind"] == "video"]
+    pixels = lambda o: (o["width"] or 0) * (o["height"] or 0) or float("inf")
+    small = [o for o in videos if pixels(o) <= limit * 1.1]
+    return max(small, key=pixels) if small else min(videos, key=pixels)
+
+
 class Downloader:
     _PROGRESS_RE = re.compile(r"\[download\]\s+([\d.]+)%")
     _FFMPEG_TIME_RE = re.compile(r"out_time_us=(\d+)")
@@ -270,17 +288,23 @@ class Downloader:
         else:
             process.terminate()
 
-    def _run(self, args, cancel_event, on_line=None):
-        """Run a command to the end and return (returncode, stdout, stderr), killing it on cancel."""
+    def _run(self, args, cancel_event, on_line=None, stall_timeout=None):
+        """Run a command to the end and return (returncode, stdout, stderr), killing it on cancel.
+
+        With stall_timeout, an ffmpeg that makes no progress for that many seconds is killed too.
+        """
         process = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             encoding="utf-8", errors="replace", **POPEN_FLAGS,
         )
         output = {}
+        progress = {"line": None, "time": time.monotonic()}
 
         def read_stdout():
             lines = []
             for line in process.stdout:
+                if line.startswith("out_time_us=") and line != progress["line"]:
+                    progress.update(line=line, time=time.monotonic())
                 if on_line:
                     on_line(line)
                 else:
@@ -294,16 +318,19 @@ class Downloader:
         for reader in readers:
             reader.start()
 
-        cancelled = False
+        cancelled = stalled = False
         while process.poll() is None:
-            if cancel_event.wait(0.2):
-                cancelled = True
+            cancelled = cancel_event.wait(0.2)
+            stalled = bool(stall_timeout) and time.monotonic() - progress["time"] > stall_timeout
+            if cancelled or stalled:
                 self._kill(process)
                 process.wait()
         for reader in readers:
             reader.join(timeout=5)
         if cancelled:
             raise DownloadCancelled("Download cancelled by user.")
+        if stalled:
+            raise RuntimeError("The download stalled.")
         return process.returncode, output.get("stdout", ""), output.get("stderr", "")
 
     def _fetch_thumbnail(self, url):
@@ -381,11 +408,17 @@ class Downloader:
             raise RuntimeError("yt-dlp finished without producing a file.")
         return os.path.join(work_dir, files[0])
 
-    def _download_native(self, data, option, container, work_dir, cancel_event, report, use_cookies, info_file):
+    def _download_native(self, data, option, container, work_dir, cancel_event, report, use_cookies, info_file, trimming=False):
         """Default method: yt-dlp downloads the streams and joins them itself."""
         source = ["--load-info-json", info_file] if info_file else ["--", data["url"]]
         base = self._base_args(data["youtube"], use_cookies)
 
+        if option["kind"] == "audio" and trimming:
+            # Left as it is, because it gets converted when it's cut
+            return [self._ytdlp_download(
+                ["-f", option["audio_id"], *base, *source], work_dir, "audio", cancel_event,
+                lambda p: report("Downloading audio", p),
+            )]
         if option["kind"] == "audio":
             args = ["-f", option["audio_id"], "-x", "--audio-format", "mp3", "--audio-quality", f"{MP3_KBPS}K"]
             return [self._ytdlp_download(
@@ -437,45 +470,109 @@ class Downloader:
             audio = executor.submit(download, "audio", f"{option['audio_id']}/ba")
             return [video.result(), audio.result()]
 
-    def _codecs(self, path):
+    def _download_whole(self, data, option, container, work_dir, cancel_event, report, use_cookies, info_file, trimming):
+        """Download with the default method, or with the backup method if that fails."""
+        try:
+            return self._download_native(data, option, container, work_dir, cancel_event, report, use_cookies, info_file, trimming)
+        except DownloadCancelled:
+            raise
+        except Exception:
+            report("Retrying with the backup method", 0)
+            backup_dir = os.path.join(work_dir, "backup")
+            os.mkdir(backup_dir)
+            if option["kind"] == "video" and option["audio_id"]:
+                return self._download_separately(data, option, backup_dir, cancel_event, report, use_cookies)
+            # A single stream can't be split, so start over with fresh links instead
+            return self._download_native(data, option, container, backup_dir, cancel_event, report, use_cookies, None, trimming)
+
+    def _probe(self, input_args):
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_disposition=attached_pic", "-of", "json", path],
-            capture_output=True, encoding="utf-8", errors="replace", **POPEN_FLAGS,
+            ["ffprobe", "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate:stream_disposition=attached_pic",
+             "-of", "json", *input_args],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=60, **POPEN_FLAGS,
         )
-        streams = json.loads(result.stdout or "{}").get("streams", [])
-        codecs = {}
-        for stream in streams:
+        info = json.loads(result.stdout or "{}")
+        streams = {}
+        for stream in info.get("streams", []):
             if not stream.get("disposition", {}).get("attached_pic"):
-                codecs.setdefault(stream["codec_type"], stream["codec_name"])
-        return codecs
+                streams.setdefault(stream["codec_type"], stream)
+        return streams, float(info.get("format", {}).get("duration") or 0)
 
-    def _finalize(self, files, container, work_dir, duration, cancel_event, report):
-        """Turn the downloaded file(s) into one file of the wanted type, re-encoding only when there's no way around it."""
+    def _stream_inputs(self, data, option):
+        """ffmpeg inputs for reading just a part of the video from the site, or None if it has no streams that allow it.
+
+        Only HLS streams work for this. YouTube throttles its normal ones when they aren't read from start to end.
+        """
+        formats = [f for f in json.loads(data["info_json"]).get("formats") or [] if not f.get("has_drm")]
+        by_id = {f["format_id"]: f for f in formats}
+        hls = [f for f in formats if (f.get("protocol") or "").startswith("m3u8") and f.get("url", "").startswith("http")]
+
+        def find_audio():
+            language = by_id[option["audio_id"]].get("language")
+            audios = [f for f in hls if f.get("vcodec") == "none" and f.get("acodec") != "none" and f.get("language") == language]
+            return audios[-1] if audios else None
+
+        if option["kind"] == "audio":
+            chosen = by_id[option["audio_id"]]
+            streams = [chosen if chosen in hls else find_audio()]
+        else:
+            video = by_id[option["video_id"]]
+            if video not in hls:
+                same_size = [f for f in hls if f.get("vcodec") != "none"
+                             and (f.get("width"), f.get("height")) == (option["width"], option["height"])]
+                h264 = [f for f in same_size if (f.get("vcodec") or "").startswith("avc")]
+                video = (h264 or same_size or [None])[-1]
+            streams = [video]
+            if video and video.get("acodec") == "none" and option["audio_id"]:
+                streams.append(find_audio())
+        if None in streams:
+            return None
+
+        inputs = []
+        for stream in streams:
+            headers = "".join(f"{key}: {value}\r\n" for key, value in (stream.get("http_headers") or {}).items())
+            inputs.append([*(["-headers", headers] if headers else []), "-i", stream["url"]])
+        return inputs
+
+    def _finalize(self, inputs, container, work_dir, duration, cancel_event, report, trim=None, fast_cut=False, stall_timeout=None):
+        """Turn the downloaded file(s) into one file of the wanted type, re-encoding only when there's no way around it.
+
+        Cutting at an exact frame is one of those cases, since a copied stream can only start at a keyframe.
+        """
+        exact = bool(trim) and container == "mp4" and not fast_cut
         codecs = {}
-        for file in files:
-            codecs.update(self._codecs(file))
-        copy_video = container == "mkv" or codecs.get("video") in (None, "h264")
-        copy_audio = container == "mkv" or codecs.get("audio") in (None, "aac", "mp3")
+        if container == "mp4" and not exact:
+            for input_args in inputs:
+                codecs.update({kind: stream["codec_name"] for kind, stream in self._probe(input_args)[0].items()})
+        copy_video = container == "mkv" or (not exact and codecs.get("video") in (None, "h264"))
+        copy_audio = container == "mkv" or (not exact and codecs.get("audio") in (None, "aac", "mp3"))
 
-        if len(files) == 1 and copy_video and copy_audio and files[0].endswith(f".{container}"):
-            return files[0]
+        if len(inputs) == 1 and not trim and copy_video and copy_audio and inputs[0][-1].endswith(f".{container}"):
+            return inputs[0][-1]
 
         output = os.path.join(work_dir, f"final.{container}")
         command = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1"]
-        for file in files:
-            command += ["-i", file]
-        for index in range(len(files)):
-            command += ["-map", f"{index}:V?", "-map", f"{index}:a?"]
-        # yuv420p because most players can't show 10-bit H.264, and the filter because it needs even dimensions
-        command += ["-c:v", "copy"] if copy_video else [
-            "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
-        ]
-        command += ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "192k"]
+        for input_args in inputs:
+            if trim:
+                duration = trim[1] - trim[0]
+                command += ["-ss", f"{max(trim[0] - SEEK_MARGIN, 0):.4f}", "-t", f"{duration:.4f}"]
+            command += input_args
+        if container == "mp3":
+            command += ["-map", f"{len(inputs) - 1}:a:0", "-c:a", "libmp3lame", "-b:a", f"{MP3_KBPS}k"]
+            stage = "Converting to MP3"
+        else:
+            for index in range(len(inputs)):
+                command += ["-map", f"{index}:V?", "-map", f"{index}:a?"]
+            # yuv420p because most players can't show 10-bit H.264, and the filter because it needs even dimensions
+            command += ["-c:v", "copy"] if copy_video else [
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+            ]
+            command += ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "192k"]
+            stage = "Converting to MP4" if not copy_video else "Cutting" if trim else "Merging streams"
         if container == "mp4":
             command += ["-movflags", "+faststart"]
         command.append(output)
-
-        stage = "Merging streams" if copy_video else "Converting to MP4"
 
         def on_line(line):
             match = self._FFMPEG_TIME_RE.search(line)
@@ -483,12 +580,70 @@ class Downloader:
                 report(stage, min(int(match.group(1)) / 1e6 / duration, 1), finalizing=True)
 
         report(stage, 0, finalizing=True)
-        code, _, stderr = self._run(command, cancel_event, on_line)
+        code, _, stderr = self._run(command, cancel_event, on_line, stall_timeout)
         if code != 0:
             raise RuntimeError(f"ffmpeg failed: {self._error_message(stderr)}")
         return output
 
-    def _remove_dir(self, path):
+    def _download_selection(self, data, option, container, work_dir, queue, cancel_event, trim, fast_cut):
+        """Fetch only the selected part. Returns None if that isn't possible, so the whole video is needed."""
+        try:
+            inputs = self._stream_inputs(data, option)
+            if not inputs:
+                return None
+
+            def report(stage, fraction, finalizing=False):
+                queue.put(("Downloading selection", fraction))
+
+            result = self._finalize(inputs, container, work_dir, None, cancel_event, report, trim, fast_cut, STALL_TIMEOUT)
+            # ffmpeg skips pieces it can't download without calling it a failure
+            if self._probe([result])[1] < trim[1] - trim[0] - 1:
+                return None
+            return result
+        except DownloadCancelled:
+            raise
+        except Exception:
+            return None
+
+    def fetch_preview(self, data, work_dir, queue, cancel_event, use_cookies=False):
+        """Download a small copy of the video for the trim window."""
+        try:
+            option = pick_preview_option(data)
+            info_file = os.path.join(work_dir, "info.json")
+            with open(info_file, "w", encoding="utf-8") as f:
+                f.write(data["info_json"])
+
+            def report(stage, fraction):
+                queue.put(("Loading preview...", fraction))
+
+            try:
+                path = self._download_native(data, option, "mp4", work_dir, cancel_event, report, use_cookies, info_file)[0]
+            except DownloadCancelled:
+                raise
+            except Exception:
+                retry_dir = os.path.join(work_dir, "retry")
+                os.mkdir(retry_dir)
+                path = self._download_native(data, option, "mp4", retry_dir, cancel_event, report, use_cookies, None)[0]
+
+            streams, duration = self._probe([path])
+            video = streams.get("video")
+            if not video or not duration:
+                return {"error": "This video can't be previewed."}
+            numerator, denominator = (int(n) for n in video["avg_frame_rate"].split("/"))
+            return {
+                "path": path,
+                "width": video["width"],
+                "height": video["height"],
+                "fps": numerator / denominator if numerator and denominator else 30,
+                "duration": duration,
+                "has_audio": "audio" in streams,
+            }
+        except DownloadCancelled:
+            return {"error": "Cancelled."}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def remove_dir(self, path):
         # Windows can hold on to files for a moment after their process was killed
         for _ in range(10):
             shutil.rmtree(path, ignore_errors=True)
@@ -496,11 +651,11 @@ class Downloader:
                 return
             time.sleep(0.3)
 
-    def download_stream(self, data, option, container, target_dir, queue, cancel_event, use_cookies=False):
+    def download_stream(self, data, option, container, target_dir, queue, cancel_event, use_cookies=False, trim=None, fast_cut=False):
         """Return {"path": file}, {"cancelled": True} or {"error": message}."""
         work_dir = None
         # Converting takes far longer than downloading, so it gets most of the progress bar
-        converting = option["needs_conversion"] and container == "mp4"
+        converting = option["kind"] == "video" and container == "mp4" and (option["needs_conversion"] or (trim and not fast_cut))
         download_share = DOWNLOAD_WEIGHT if converting else 1
 
         def report(stage, fraction, finalizing=False):
@@ -515,26 +670,20 @@ class Downloader:
             with open(info_file, "w", encoding="utf-8") as f:
                 f.write(data["info_json"])
 
-            try:
-                files = self._download_native(data, option, container, work_dir, cancel_event, report, use_cookies, info_file)
-            except DownloadCancelled:
-                raise
-            except Exception:
-                report("Retrying with the backup method", 0)
-                backup_dir = os.path.join(work_dir, "backup")
-                os.mkdir(backup_dir)
-                if option["kind"] == "video" and option["audio_id"]:
-                    files = self._download_separately(data, option, backup_dir, cancel_event, report, use_cookies)
+            ext = "mp3" if option["kind"] == "audio" else container
+            result = None
+            if trim:
+                result = self._download_selection(data, option, ext, work_dir, queue, cancel_event, trim, fast_cut)
+            if not result:
+                files = self._download_whole(data, option, container, work_dir, cancel_event, report, use_cookies, info_file, bool(trim))
+                if ext == "mp3" and not trim:
+                    result = files[0]
                 else:
-                    # A single stream can't be split, so start over with fresh links instead
-                    files = self._download_native(data, option, container, backup_dir, cancel_event, report, use_cookies, None)
+                    inputs = [["-i", file] for file in files]
+                    result = self._finalize(inputs, ext, work_dir, data["duration"], cancel_event, report, trim, fast_cut)
 
-            if option["kind"] == "audio":
-                result, ext = files[0], "mp3"
-            else:
-                result, ext = self._finalize(files, container, work_dir, data["duration"], cancel_event, report), container
-
-            path = self.get_unique_filename(os.path.join(target_dir, self._safe_title(data["title"])), ext)
+            title = self._safe_title(data["title"]) + (" (clip)" if trim else "")
+            path = self.get_unique_filename(os.path.join(target_dir, title), ext)
             os.rename(result, path)
             return {"path": path}
         except DownloadCancelled:
@@ -543,7 +692,7 @@ class Downloader:
             return {"error": str(e)}
         finally:
             if work_dir:
-                self._remove_dir(work_dir)
+                self.remove_dir(work_dir)
 
 
 class Gui:
@@ -559,6 +708,7 @@ class Gui:
         self.downloader = Downloader()
         self.use_cookies = False
         self.download_path = load_download_path()
+        self.preview = None
 
         self.root = root
         self.root.title(APP_NAME)
@@ -732,7 +882,7 @@ class Gui:
         window.after(300, lambda: self._set_icon(window))
         window.protocol(
             "WM_DELETE_WINDOW",
-            lambda: (window.destroy(), self.download_button.configure(state="normal")),
+            lambda: (window.destroy(), self._discard_preview(), self.download_button.configure(state="normal")),
         )
 
         thumbnail = self._thumbnail_image(data)
@@ -748,24 +898,57 @@ class Gui:
             details.append(f"first of {data['playlist_count']} videos at this link")
         tk.CTkLabel(master=window, text="  |  ".join(d for d in details if d)).pack()
 
+        format_note = ("Resolutions with a format menu have no ready-made MP4. Converting to MP4 plays everywhere but can take "
+                       "long. MKV skips the conversion and is much faster, but some players may not open it.")
         if any_conversion:
-            tk.CTkLabel(
-                master=window, wraplength=PICKER_WIDTH - 40, text_color=("gray35", "gray70"),
-                text="Resolutions with a format menu have no ready-made MP4. Converting to MP4 plays everywhere but can take "
-                     "long. MKV skips the conversion and is much faster, but some players may not open it.",
-            ).pack(padx=20, pady=(4, 0))
+            format_label = tk.CTkLabel(
+                master=window, wraplength=PICKER_WIDTH - 40, text_color=("gray35", "gray70"), text=format_note,
+            )
+            format_label.pack(padx=20, pady=(4, 0))
+
+        selection = {"trim": None}
+        size_labels = []
+        fast_cut = tk.CTkCheckBox(master=window, text="Fast cut (no converting, but may show a few extra seconds at the start)")
+
+        def show_trim(trim, duration):
+            selection["trim"] = trim
+            share = (trim[1] - trim[0]) / duration if trim else 1
+            for label, option in size_labels:
+                label.configure(text=format_size(option["size"] and option["size"] * share))
+            if any_conversion:
+                format_label.configure(text=format_note + (" Trimmed MKVs can start a few seconds early." if trim else ""))
+            if trim:
+                trim_label.configure(text=f"{format_time(trim[0])}  to  {format_time(trim[1])}")
+                fast_cut.pack(pady=(6, 0), after=trim_frame)
+            else:
+                trim_label.configure(text="Whole video")
+                fast_cut.pack_forget()
+
+        if any(option["kind"] == "video" for option in options):
+            trim_frame = tk.CTkFrame(master=window, fg_color="transparent")
+            trim_frame.pack(pady=(8, 0))
+            trim_label = tk.CTkLabel(master=trim_frame, text="Whole video")
+            trim_label.pack(side="left", padx=8)
+            tk.CTkButton(
+                master=trim_frame, text="Trim...", width=80,
+                command=lambda: self._open_trim(window, data, selection["trim"], show_trim),
+            ).pack(side="left")
 
         rows = tk.CTkScrollableFrame(master=window, width=PICKER_WIDTH - 50, height=min(len(options) * 40, 280))
         rows.pack(padx=12, pady=12)
         rows.grid_columnconfigure(0, weight=1)
 
         def choose(option, container):
+            fast = bool(fast_cut.get())
             window.destroy()
-            self._start_download(data, option, container)
+            self._discard_preview()
+            self._start_download(data, option, container, selection["trim"], fast)
 
         for i, option in enumerate(options):
             tk.CTkLabel(master=rows, text=option["label"]).grid(row=i, column=0, padx=5, pady=6, sticky="w")
-            tk.CTkLabel(master=rows, text=format_size(option["size"])).grid(row=i, column=1, padx=5)
+            size_label = tk.CTkLabel(master=rows, text=format_size(option["size"]))
+            size_label.grid(row=i, column=1, padx=5)
+            size_labels.append((size_label, option))
 
             containers = {"MP4": "mp4", "MKV (faster)": "mkv"}
             if option["needs_conversion"]:
@@ -784,7 +967,47 @@ class Gui:
         window.geometry(f"+{left}+{top}")
         window.grab_set()
 
-    def _start_download(self, data, option, container):
+    def _open_trim(self, window, data, trim, on_done):
+        if self.preview and self.preview["future"].done() and "error" in self._preview_state():
+            self._discard_preview()
+        if not self.preview:
+            # Kept until the download window closes, so trimming again doesn't load it again
+            preview = {
+                "dir": tempfile.mkdtemp(prefix="video-downloader-preview-"),
+                "queue": self.manager.Queue(),
+                "cancel": self.manager.Event(),
+                "progress": ("Loading preview...", 0),
+            }
+            preview["future"] = self.executor.submit(
+                self.downloader.fetch_preview, data, preview["dir"], preview["queue"], preview["cancel"], self.use_cookies,
+            )
+            self.preview = preview
+        TrimWindow(window, self._shorten(data["title"], 60), self._preview_state, trim, on_done, self._set_icon)
+
+    def _preview_state(self):
+        preview = self.preview
+        if preview["future"].done():
+            try:
+                return preview["future"].result()
+            except Exception as e:
+                return {"error": str(e)}
+        while not preview["queue"].empty():
+            preview["progress"] = preview["queue"].get_nowait()
+        return {"loading": preview["progress"]}
+
+    def _discard_preview(self):
+        preview, self.preview = self.preview, None
+        if not preview:
+            return
+        preview["cancel"].set()
+
+        def clean_up():
+            concurrent.futures.wait([preview["future"]])
+            self.downloader.remove_dir(preview["dir"])
+
+        threading.Thread(target=clean_up).start()
+
+    def _start_download(self, data, option, container, trim=None, fast_cut=False):
         self.is_downloading = True
         self.title_label.configure(text=self._shorten(data["title"], 85))
         self.status_label.configure(text="Starting download...")
@@ -793,7 +1016,7 @@ class Gui:
         future = self.executor.submit(
             self.downloader.download_stream,
             data, option, container, self.download_path,
-            self.progress_queue, self.cancel_event, self.use_cookies,
+            self.progress_queue, self.cancel_event, self.use_cookies, trim, fast_cut,
         )
         self.root.after(100, lambda: self.update_progress(future))
 
@@ -855,6 +1078,7 @@ class Gui:
                     self.cancel_event.set()
                     self.root.destroy()
         else:
+            self._discard_preview()
             self.root.destroy()
 
     def close_messagebox(self):
